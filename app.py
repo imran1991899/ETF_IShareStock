@@ -2,6 +2,7 @@ import glob
 import os
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
 
 try:
@@ -18,8 +19,28 @@ st.set_page_config(
 DATA_DIR = "data"
 HISTORY_DIR = os.path.join(DATA_DIR, "history")
 
+# Configure your GitHub repo details (or pass via st.secrets)
+DEFAULT_OWNER = st.secrets.get("GITHUB_OWNER", "")
+DEFAULT_REPO = st.secrets.get("GITHUB_REPO", "etf_isharestock")
+DEFAULT_WORKFLOW = st.secrets.get("GITHUB_WORKFLOW", "daily_fetch.yml")
+DEFAULT_REF = st.secrets.get("GITHUB_REF", "main")
 
-@st.cache_data(ttl=3600)
+
+def trigger_github_action(owner: str, repo: str, workflow_file: str, ref: str, token: str) -> tuple[bool, str]:
+    url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow_file}/dispatches"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    payload = {"ref": ref}
+    resp = requests.post(url, headers=headers, json=payload, timeout=20)
+    if resp.status_code == 204:
+        return True, f"Triggered `{workflow_file}` on `{owner}/{repo}` ({ref}). GitHub Actions will commit new CSVs to `data/history/` shortly."
+    return False, f"GitHub API error ({resp.status_code}): {resp.text}"
+
+
+@st.cache_data(ttl=60)
 def load_snapshots() -> dict[str, pd.DataFrame]:
     files = sorted(glob.glob(os.path.join(HISTORY_DIR, "*.csv")))
     snapshots = {}
@@ -33,31 +54,49 @@ st.title("📊 iShares MSCI World Islamic UCITS ETF (ISWD) — Daily Tracker")
 st.caption("Automated Shariah-Compliant Global Equity Holdings & Analytics (ISIN: IE00B27YCN58)")
 
 with st.sidebar:
-    st.header("Data Controls")
-    if sync_all_holdings is None:
-        st.warning("`fetch_holdings.py` not found next to `app.py`. Live sync button disabled.")
-    elif st.button("🔄 Fetch Live & Dropdown Dates", use_container_width=True):
+    st.header("GitHub Action Trigger")
+    gh_owner = st.text_input("GitHub Username / Owner", value=DEFAULT_OWNER, placeholder="your-username")
+    gh_repo = st.text_input("Repository Name", value=DEFAULT_REPO, placeholder="etf_isharestock")
+    gh_token = st.secrets.get("GITHUB_TOKEN", "") or st.text_input(
+        "GitHub Token (Actions: Read/Write)",
+        value="",
+        type="password",
+        help="Or store GITHUB_TOKEN in Streamlit Secrets.",
+    )
+
+    if st.button("🚀 Run GitHub Action Now", use_container_width=True, type="primary"):
+        if not gh_owner or not gh_repo or not gh_token:
+            st.error("Please enter GitHub Owner, Repo, and a Token with Actions write permission.")
+        else:
+            with st.spinner("Dispatching workflow on GitHub..."):
+                ok, msg = trigger_github_action(gh_owner, gh_repo, DEFAULT_WORKFLOW, DEFAULT_REF, gh_token)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+    st.divider()
+    st.header("Local / App Data Controls")
+    if sync_all_holdings is not None and st.button("🔄 Fetch Directly in App", use_container_width=True):
         with st.spinner("Downloading latest and historical snapshots from iShares..."):
             latest_dt = sync_all_holdings()
             st.cache_data.clear()
             st.success(f"Synced! Latest date: {latest_dt}")
+            st.rerun()
 
 snapshots = load_snapshots()
 
-if not snapshots and sync_all_holdings is not None:
-    st.info("No local snapshots found yet. Fetching live and historical data from iShares...")
-    with st.spinner("Downloading holdings from iShares..."):
-        sync_all_holdings()
-        st.cache_data.clear()
-        snapshots = load_snapshots()
-
 if not snapshots:
-    st.error("No holdings CSV files found in `data/history/`. Run `fetch_holdings.py` or trigger the GitHub Action first.")
+    st.warning(
+        "No holdings CSV files found in `data/history/`. "
+        "Click **🚀 Run GitHub Action Now** in the sidebar (or run the workflow on GitHub) to generate the CSVs."
+    )
     st.stop()
 
 available_dates = sorted(snapshots.keys(), reverse=True)
 
 with st.sidebar:
+    st.divider()
     selected_date = st.selectbox("Select Holdings Date", available_dates, index=0)
     compare_options = [d for d in available_dates if d < selected_date]
     compare_date = (
