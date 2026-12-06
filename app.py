@@ -1,5 +1,6 @@
 import glob
 import os
+import time
 import pandas as pd
 import plotly.express as px
 import requests
@@ -20,26 +21,38 @@ st.set_page_config(
 )
 
 DEFAULT_OWNER = st.secrets.get("GITHUB_OWNER", "imran1991899")
-DEFAULT_REPO = st.secrets.get("GITHUB_REPO", "etf_isharestock")
+DEFAULT_REPO = st.secrets.get("GITHUB_REPO", "ETF_IShareStock")
 DEFAULT_WORKFLOW = st.secrets.get("GITHUB_WORKFLOW", "daily_download.yml")
 DEFAULT_REF = st.secrets.get("GITHUB_REF", "main")
 
 
-def trigger_workflow(owner: str, repo: str, workflow_file: str, ref: str, token: str) -> tuple[bool, str]:
-    headers = {
+def _gh_headers(token: str) -> dict[str, str]:
+    return {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
 
-    # Verify repo & find matching workflow automatically if needed
+
+def trigger_and_wait_workflow(
+    owner: str,
+    repo: str,
+    workflow_file: str,
+    ref: str,
+    token: str,
+    status_placeholder,
+    timeout_sec: int = 300,
+) -> tuple[bool, str]:
+    headers = _gh_headers(token)
+
     repo_resp = requests.get(f"https://api.github.com/repos/{owner}/{repo}", headers=headers, timeout=20)
     if repo_resp.status_code != 200:
         return False, f"Repo check failed ({repo_resp.status_code}) for `{owner}/{repo}`: {repo_resp.text}"
 
-    actual_repo = repo_resp.json().get("name", repo)
-    default_branch = repo_resp.json().get("default_branch", ref)
-    target_ref = ref or default_branch
+    repo_json = repo_resp.json()
+    actual_repo = repo_json.get("name", repo)
+    target_ref = ref or repo_json.get("default_branch", "main")
+    start_ts = time.time()
 
     wf_list_resp = requests.get(
         f"https://api.github.com/repos/{owner}/{actual_repo}/actions/workflows",
@@ -51,8 +64,7 @@ def trigger_workflow(owner: str, repo: str, workflow_file: str, ref: str, token:
         workflows = wf_list_resp.json().get("workflows", [])
         matched = None
         for wf in workflows:
-            path_name = os.path.basename(wf.get("path", ""))
-            if path_name == workflow_file:
+            if os.path.basename(wf.get("path", "")) == workflow_file:
                 matched = wf
                 break
         if matched is None and workflows:
@@ -64,9 +76,44 @@ def trigger_workflow(owner: str, repo: str, workflow_file: str, ref: str, token:
         f"https://api.github.com/repos/{owner}/{actual_repo}/actions/workflows/{target_workflow}/dispatches"
     )
     resp = requests.post(dispatch_url, headers=headers, json={"ref": target_ref}, timeout=20)
-    if resp.status_code == 204:
-        return True, f"Triggered workflow on `{owner}/{actual_repo}` ({target_ref})."
-    return False, f"GitHub API error ({resp.status_code}): {resp.text}"
+    if resp.status_code != 204:
+        return False, f"GitHub API error ({resp.status_code}): {resp.text}"
+
+    status_placeholder.info(f"Triggered workflow on `{owner}/{actual_repo}` ({target_ref}). Waiting for GitHub runner...")
+    time.sleep(3)
+
+    runs_url = f"https://api.github.com/repos/{owner}/{actual_repo}/actions/runs"
+    while time.time() - start_ts < timeout_sec:
+        runs_resp = requests.get(
+            runs_url,
+            headers=headers,
+            params={"branch": target_ref, "per_page": 5},
+            timeout=20,
+        )
+        if runs_resp.status_code == 200:
+            runs = runs_resp.json().get("workflow_runs", [])
+            recent_run = None
+            for r in runs:
+                created_at = r.get("created_at", "")
+                if r.get("event") == "workflow_dispatch" and created_at >= "2020-01-01":
+                    recent_run = r
+                    break
+            if recent_run is None and runs:
+                recent_run = runs[0]
+
+            if recent_run:
+                run_status = recent_run.get("status", "queued")
+                conclusion = recent_run.get("conclusion")
+                run_url = recent_run.get("html_url", "")
+                if run_status == "completed":
+                    if conclusion == "success":
+                        return True, f"Action finished (`success`). Updated data loaded! [View Run]({run_url})"
+                    return False, f"Action finished with status `{conclusion or 'unknown'}`. [View Run]({run_url})"
+                status_placeholder.info(f"Action status: `{run_status}`... [View Run]({run_url})")
+
+        time.sleep(5)
+
+    return False, "Timed out waiting for GitHub Action to complete. Check GitHub Actions tab and refresh."
 
 
 @st.cache_data(ttl=60)
@@ -84,29 +131,46 @@ def load_daily_files() -> dict[str, pd.DataFrame]:
     return dict(sorted(snapshots.items(), reverse=True))
 
 
+if "action_status" not in st.session_state:
+    st.session_state["action_status"] = None
+
 st.title("📊 ISWD Holdings — Daily Chromium Downloader & Analyzer")
 st.caption("Reads 'As of' dates from iShares, downloads holdings files, and analyzes every date")
 
 with st.sidebar:
     st.header("Run GitHub Action")
     gh_owner = st.text_input("GitHub Owner", value=DEFAULT_OWNER, placeholder="your-username")
-    gh_repo = st.text_input("GitHub Repo", value=DEFAULT_REPO, placeholder="etf_isharestock")
+    gh_repo = st.text_input("GitHub Repo", value=DEFAULT_REPO, placeholder="ETF_IShareStock")
     gh_token = st.secrets.get("GITHUB_TOKEN", "") or st.text_input(
         "GitHub Token (Actions: Read/Write)",
         value="",
         type="password",
     )
 
+    action_feedback = st.empty()
+    if st.session_state["action_status"]:
+        st_ok, st_msg = st.session_state["action_status"]
+        if st_ok:
+            action_feedback.success(st_msg)
+        else:
+            action_feedback.error(st_msg)
+
     if st.button("🚀 Run GitHub Action Now", use_container_width=True, type="primary"):
         if not gh_owner or not gh_repo or not gh_token:
-            st.error("Enter GitHub Owner, Repo, and Token.")
+            st.session_state["action_status"] = (False, "Enter GitHub Owner, Repo, and Token.")
+            st.rerun()
         else:
-            with st.spinner("Dispatching GitHub Action..."):
-                ok, msg = trigger_workflow(gh_owner, gh_repo, DEFAULT_WORKFLOW, DEFAULT_REF, gh_token)
-                if ok:
-                    st.success(msg)
-                else:
-                    st.error(msg)
+            ok, msg = trigger_and_wait_workflow(
+                gh_owner,
+                gh_repo,
+                DEFAULT_WORKFLOW,
+                DEFAULT_REF,
+                gh_token,
+                action_feedback,
+            )
+            st.session_state["action_status"] = (ok, msg)
+            st.cache_data.clear()
+            st.rerun()
 
     st.divider()
     st.header("Chromium / File Controls")
