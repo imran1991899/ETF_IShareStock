@@ -19,22 +19,53 @@ st.set_page_config(
     layout="wide",
 )
 
-DEFAULT_OWNER = st.secrets.get("GITHUB_OWNER", "")
-DEFAULT_REPO = st.secrets.get("GITHUB_REPO", "ETF_IShareStock")
+DEFAULT_OWNER = st.secrets.get("GITHUB_OWNER", "imran1991899")
+DEFAULT_REPO = st.secrets.get("GITHUB_REPO", "etf_isharestock")
 DEFAULT_WORKFLOW = st.secrets.get("GITHUB_WORKFLOW", "daily_download.yml")
 DEFAULT_REF = st.secrets.get("GITHUB_REF", "main")
 
 
 def trigger_workflow(owner: str, repo: str, workflow_file: str, ref: str, token: str) -> tuple[bool, str]:
-    url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{workflow_file}/dispatches"
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    resp = requests.post(url, headers=headers, json={"ref": ref}, timeout=20)
+
+    # Verify repo & find matching workflow automatically if needed
+    repo_resp = requests.get(f"https://api.github.com/repos/{owner}/{repo}", headers=headers, timeout=20)
+    if repo_resp.status_code != 200:
+        return False, f"Repo check failed ({repo_resp.status_code}) for `{owner}/{repo}`: {repo_resp.text}"
+
+    actual_repo = repo_resp.json().get("name", repo)
+    default_branch = repo_resp.json().get("default_branch", ref)
+    target_ref = ref or default_branch
+
+    wf_list_resp = requests.get(
+        f"https://api.github.com/repos/{owner}/{actual_repo}/actions/workflows",
+        headers=headers,
+        timeout=20,
+    )
+    target_workflow = workflow_file
+    if wf_list_resp.status_code == 200:
+        workflows = wf_list_resp.json().get("workflows", [])
+        matched = None
+        for wf in workflows:
+            path_name = os.path.basename(wf.get("path", ""))
+            if path_name == workflow_file:
+                matched = wf
+                break
+        if matched is None and workflows:
+            matched = workflows[0]
+        if matched is not None:
+            target_workflow = matched.get("id") or os.path.basename(matched.get("path", workflow_file))
+
+    dispatch_url = (
+        f"https://api.github.com/repos/{owner}/{actual_repo}/actions/workflows/{target_workflow}/dispatches"
+    )
+    resp = requests.post(dispatch_url, headers=headers, json={"ref": target_ref}, timeout=20)
     if resp.status_code == 204:
-        return True, f"Triggered `{workflow_file}` on `{owner}/{repo}`."
+        return True, f"Triggered workflow on `{owner}/{actual_repo}` ({target_ref})."
     return False, f"GitHub API error ({resp.status_code}): {resp.text}"
 
 
@@ -59,7 +90,7 @@ st.caption("Reads 'As of' dates from iShares, downloads holdings files, and anal
 with st.sidebar:
     st.header("Run GitHub Action")
     gh_owner = st.text_input("GitHub Owner", value=DEFAULT_OWNER, placeholder="your-username")
-    gh_repo = st.text_input("GitHub Repo", value=DEFAULT_REPO, placeholder="ETF_IShareStock")
+    gh_repo = st.text_input("GitHub Repo", value=DEFAULT_REPO, placeholder="etf_isharestock")
     gh_token = st.secrets.get("GITHUB_TOKEN", "") or st.text_input(
         "GitHub Token (Actions: Read/Write)",
         value="",
@@ -72,7 +103,10 @@ with st.sidebar:
         else:
             with st.spinner("Dispatching GitHub Action..."):
                 ok, msg = trigger_workflow(gh_owner, gh_repo, DEFAULT_WORKFLOW, DEFAULT_REF, gh_token)
-                st.success(msg) if ok else st.error(msg)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
 
     st.divider()
     st.header("Chromium / File Controls")
