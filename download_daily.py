@@ -76,7 +76,39 @@ def parse_holdings_bytes(raw_bytes: bytes, fallback_date: str | None = None) -> 
     return df, holdings_date
 
 
-def _dismiss_banners(page: Page) -> None:
+def _dismiss_tnc_and_banners(page: Page) -> None:
+    # 1. Handle iShares Terms & Conditions modal (dialog.oneds-tnc-modal)
+    tnc_dialog = page.locator("dialog.oneds-tnc-modal, dialog[open]").first
+    try:
+        if tnc_dialog.count() > 0 and tnc_dialog.is_visible(timeout=3000):
+            print("Terms & Conditions modal detected; attempting to accept...")
+            # Scroll inside modal body in case Accept is gated on scrolling
+            scrollable = tnc_dialog.locator("div, section, article").filter(has_text=re.compile("Access to information", re.I))
+            if scrollable.count() > 0:
+                try:
+                    scrollable.first.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+                    page.wait_for_timeout(400)
+                except Exception:
+                    pass
+
+            accept_btn = tnc_dialog.locator("button, a").filter(
+                has_text=re.compile(r"accept|agree|confirm|continue|proceed|individual", re.I)
+            )
+            for idx in range(accept_btn.count()):
+                btn = accept_btn.nth(idx)
+                try:
+                    if btn.is_visible() and btn.is_enabled():
+                        btn.click(timeout=3000)
+                        page.wait_for_timeout(1200)
+                        if not tnc_dialog.is_visible():
+                            print("Terms & Conditions modal accepted.")
+                            break
+                except Exception:
+                    continue
+    except Exception as exc:
+        print(f"TNC modal check note: {exc}")
+
+    # 2. Handle cookie/other banners
     for label in ["Accept All Cookies", "Accept all cookies", "Accept", "I Agree", "Continue"]:
         btn = page.get_by_role("button", name=re.compile(f"^{re.escape(label)}$", re.I))
         try:
@@ -101,20 +133,15 @@ def _scroll_to_detailed_holdings(page: Page) -> None:
 
 
 def _get_as_of_options(page: Page) -> list[tuple[str, str]]:
-    """
-    Find the 'As of' control and return a list of (display_text, iso_date_or_raw).
-    Supports both native <select> dropdowns and custom dropdown menus.
-    """
-    options: list[tuple[str, str]] = []
-
-    # Case 1: Native <select> near 'As of'
+    """Return all (display_text, iso_date_or_raw) options from the 'As of' date selector."""
+    # Case 1: Native <select> elements
     selects = page.locator("select")
     for i in range(selects.count()):
         sel = selects.nth(i)
         try:
             opt_locs = sel.locator("option")
-            if opt_locs.count() >= 2:
-                vals = []
+            if opt_locs.count() >= 1:
+                vals: list[tuple[str, str]] = []
                 for j in range(opt_locs.count()):
                     txt = opt_locs.nth(j).inner_text().strip()
                     val = (opt_locs.nth(j).get_attribute("value") or "").strip()
@@ -125,21 +152,21 @@ def _get_as_of_options(page: Page) -> list[tuple[str, str]]:
         except Exception:
             continue
 
-    # Case 2: Click element following "As of" text to open custom dropdown list
+    # Case 2: Custom dropdown button/combobox near "As of"
     as_of_label = page.get_by_text(re.compile(r"^\s*as\s*of\s*$", re.I))
+    options: list[tuple[str, str]] = []
     if as_of_label.count() > 0:
         try:
-            container = as_of_label.first.locator("xpath=ancestor::*[self::div or self::section][1]")
+            container = as_of_label.first.locator("xpath=ancestor::*[self::div or self::section][2]")
             trigger = container.locator("button, [role='combobox'], [role='listbox'], input").first
             if trigger.count() > 0:
                 trigger.click(timeout=3000)
                 page.wait_for_timeout(500)
-                items = page.locator("[role='option'], li, [data-value]")
+                items = page.locator("[role='option'], li, button")
                 for k in range(items.count()):
                     txt = items.nth(k).inner_text().strip()
-                    if _parse_date_to_iso(txt):
+                    if _parse_date_to_iso(txt) and (txt, _parse_date_to_iso(txt) or txt) not in options:
                         options.append((txt, _parse_date_to_iso(txt) or txt))
-                # Close dropdown with Escape
                 page.keyboard.press("Escape")
         except Exception:
             pass
@@ -148,6 +175,8 @@ def _get_as_of_options(page: Page) -> list[tuple[str, str]]:
 
 
 def _select_date_in_ui(page: Page, display_label: str) -> None:
+    _dismiss_tnc_and_banners(page)
+
     selects = page.locator("select")
     for i in range(selects.count()):
         sel = selects.nth(i)
@@ -162,7 +191,7 @@ def _select_date_in_ui(page: Page, display_label: str) -> None:
 
     as_of_label = page.get_by_text(re.compile(r"^\s*as\s*of\s*$", re.I))
     if as_of_label.count() > 0:
-        container = as_of_label.first.locator("xpath=ancestor::*[self::div or self::section][1]")
+        container = as_of_label.first.locator("xpath=ancestor::*[self::div or self::section][2]")
         trigger = container.locator("button, [role='combobox'], [role='listbox'], input").first
         trigger.click(timeout=3000)
         page.wait_for_timeout(400)
@@ -171,9 +200,9 @@ def _select_date_in_ui(page: Page, display_label: str) -> None:
 
 
 def _click_download_and_get_bytes(page: Page) -> bytes:
+    _dismiss_tnc_and_banners(page)
     _scroll_to_detailed_holdings(page)
 
-    # Primary: user's XPath (without /text())
     xpath_btn = page.locator(f"xpath={BUTTON_XPATH}")
     if xpath_btn.count() > 0:
         try:
@@ -188,20 +217,18 @@ def _click_download_and_get_bytes(page: Page) -> bytes:
         except Exception as exc:
             print(f"Direct XPath click fallback triggered: {exc}")
 
-    # Fallback: button/link near "Detailed Holdings and Analytics"
-    section = page.get_by_text("Detailed Holdings and Analytics", exact=False).first.locator(
-        "xpath=ancestor::*[self::section or self::div][3]"
-    )
-    dl_target = section.locator("button, a").filter(has_text=re.compile("download|csv|holdings", re.I)).first
-    with page.expect_download(timeout=20000) as dl_info:
-        dl_target.scroll_into_view_if_needed(timeout=4000)
-        dl_target.click(timeout=5000)
-    download = dl_info.value
-    path = download.path()
-    if path:
-        with open(path, "rb") as f:
-            return f.read()
-    raise RuntimeError("Download completed without a local file path.")
+    dl_by_attr = page.locator("[data-id='holdings-document-download']").first
+    if dl_by_attr.count() > 0:
+        with page.expect_download(timeout=20000) as dl_info:
+            dl_by_attr.scroll_into_view_if_needed(timeout=4000)
+            dl_by_attr.click(timeout=5000)
+        download = dl_info.value
+        path = download.path()
+        if path:
+            with open(path, "rb") as f:
+                return f.read()
+
+    raise RuntimeError("Download did not produce a local file.")
 
 
 def run_chromium_daily_download(max_dates: int | None = None) -> list[str]:
@@ -232,7 +259,7 @@ def run_chromium_daily_download(max_dates: int | None = None) -> list[str]:
         print(f"Opening {ISWD_URL} in Chromium...")
         page.goto(ISWD_URL, wait_until="domcontentloaded")
         page.wait_for_timeout(4000)
-        _dismiss_banners(page)
+        _dismiss_tnc_and_banners(page)
         _scroll_to_detailed_holdings(page)
 
         date_options = _get_as_of_options(page)
@@ -260,7 +287,6 @@ def run_chromium_daily_download(max_dates: int | None = None) -> list[str]:
                 except Exception as exc:
                     print(f"Failed for date option '{disp_label}': {exc}")
         else:
-            # Download whatever date is currently active on the page
             raw_bytes = _click_download_and_get_bytes(page)
             df, actual_date = parse_holdings_bytes(raw_bytes)
             out_csv = os.path.join(DAILY_DIR, f"{actual_date}.csv")
