@@ -3,3 +3,4 @@ pandas>=2.2.0
 plotly>=5.24.0
 requests>=2.32.0
 beautifulsoup4>=4.12.3
+yfinance>=0.2.40
