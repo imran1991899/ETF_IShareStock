@@ -3,7 +3,11 @@ import os
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from fetch_holdings import sync_all_holdings
+
+try:
+    from fetch_holdings import sync_all_holdings
+except ImportError:
+    sync_all_holdings = None
 
 st.set_page_config(
     page_title="ISWD | iShares MSCI World Islamic ETF Dashboard",
@@ -28,10 +32,11 @@ def load_snapshots() -> dict[str, pd.DataFrame]:
 st.title("📊 iShares MSCI World Islamic UCITS ETF (ISWD) — Daily Tracker")
 st.caption("Automated Shariah-Compliant Global Equity Holdings & Analytics (ISIN: IE00B27YCN58)")
 
-# Sidebar Controls
 with st.sidebar:
     st.header("Data Controls")
-    if st.button("🔄 Fetch Live & Dropdown Dates", use_container_width=True):
+    if sync_all_holdings is None:
+        st.warning("`fetch_holdings.py` not found next to `app.py`. Live sync button disabled.")
+    elif st.button("🔄 Fetch Live & Dropdown Dates", use_container_width=True):
         with st.spinner("Downloading latest and historical snapshots from iShares..."):
             latest_dt = sync_all_holdings()
             st.cache_data.clear()
@@ -39,12 +44,16 @@ with st.sidebar:
 
 snapshots = load_snapshots()
 
-if not snapshots:
+if not snapshots and sync_all_holdings is not None:
     st.info("No local snapshots found yet. Fetching live and historical data from iShares...")
     with st.spinner("Downloading holdings from iShares..."):
         sync_all_holdings()
         st.cache_data.clear()
         snapshots = load_snapshots()
+
+if not snapshots:
+    st.error("No holdings CSV files found in `data/history/`. Run `fetch_holdings.py` or trigger the GitHub Action first.")
+    st.stop()
 
 available_dates = sorted(snapshots.keys(), reverse=True)
 
@@ -59,7 +68,6 @@ with st.sidebar:
 
 df = snapshots[selected_date].copy()
 
-# Filters in Sidebar
 with st.sidebar:
     st.divider()
     st.header("Filters")
@@ -84,7 +92,6 @@ if selected_sectors and "Sector" in filtered_df.columns:
 if selected_locations and "Location" in filtered_df.columns:
     filtered_df = filtered_df[filtered_df["Location"].isin(selected_locations)]
 
-# KPI Row
 total_holdings = len(filtered_df)
 total_mv = filtered_df["Market Value"].sum() if "Market Value" in filtered_df.columns else 0.0
 top10_weight = filtered_df.nlargest(10, "Weight (%)")["Weight (%)"].sum() if not filtered_df.empty else 0.0
@@ -102,7 +109,6 @@ c4.metric(
 
 st.divider()
 
-# Tabs for Analysis, Daily Changes, and Full Stock Table
 tab1, tab2, tab3 = st.tabs(["📈 Portfolio Analytics", "🔄 Daily Stock Updates", "📋 Full Stock List"])
 
 with tab1:
