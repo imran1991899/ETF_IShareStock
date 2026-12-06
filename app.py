@@ -4,11 +4,20 @@ import os
 import re
 import time
 from urllib.parse import quote_plus
-from bs4 import BeautifulSoup
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None
+
+try:
+    import yfinance as yf
+except ImportError:
+    yf = None
 
 try:
     from download_daily import DAILY_DIR, DATES_LIST_FILE, parse_holdings_bytes, run_chromium_daily_download
@@ -57,28 +66,41 @@ def _parse_openinsider_html(html_text: str, ticker: str) -> pd.DataFrame:
     if not html_text or "<table" not in html_text.lower():
         return pd.DataFrame()
 
-    soup = BeautifulSoup(html_text, "html.parser")
-    target_table = None
+    rows_data: list[list[str]] = []
+    headers: list[str] = []
 
-    for tbl in soup.find_all("table"):
-        header_cells = [_clean_cell_text(th.get_text(" ", strip=True)) for th in tbl.find_all("th")]
-        joined_h = " ".join(header_cells).lower()
-        if "trade type" in joined_h and ("insider name" in joined_h or "ticker" in joined_h):
-            target_table = tbl
-            break
+    if BeautifulSoup is not None:
+        soup = BeautifulSoup(html_text, "html.parser")
+        target_table = None
+        for tbl in soup.find_all("table"):
+            header_cells = [_clean_cell_text(th.get_text(" ", strip=True)) for th in tbl.find_all("th")]
+            joined_h = " ".join(header_cells).lower()
+            if "trade type" in joined_h and ("insider name" in joined_h or "ticker" in joined_h):
+                target_table = tbl
+                break
 
-    if target_table is None:
-        return pd.DataFrame()
+        if target_table is None:
+            return pd.DataFrame()
 
-    headers = [_clean_cell_text(th.get_text(" ", strip=True)) for th in target_table.find_all("th")]
-    rows_data = []
-    for tr in target_table.find_all("tr"):
-        tds = tr.find_all("td")
-        if not tds:
-            continue
-        cells = [_clean_cell_text(td.get_text(" ", strip=True)) for td in tds]
-        if len(cells) >= 6:
-            rows_data.append(cells)
+        headers = [_clean_cell_text(th.get_text(" ", strip=True)) for th in target_table.find_all("th")]
+        for tr in target_table.find_all("tr"):
+            tds = tr.find_all("td")
+            if not tds:
+                continue
+            cells = [_clean_cell_text(td.get_text(" ", strip=True)) for td in tds]
+            if len(cells) >= 6:
+                rows_data.append(cells)
+    else:
+        try:
+            tables = pd.read_html(io.StringIO(html_text))
+        except Exception:
+            return pd.DataFrame()
+        for tbl in tables:
+            cols = [_clean_cell_text(c) for c in tbl.columns]
+            if any("trade type" in c.lower() for c in cols):
+                headers = cols
+                rows_data = [[_clean_cell_text(v) for v in r] for r in tbl.values.tolist()]
+                break
 
     if not rows_data:
         return pd.DataFrame()
@@ -247,6 +269,82 @@ def summarize_insider_for_date(
     num_sellers = int(sellers_df[name_col].nunique()) if not sellers_df.empty else 0
     net_insiders = num_buyers - num_sellers
     return num_buyers, num_sellers, net_insiders, matched
+
+
+def _extract_stmt_value(stmt_df: pd.DataFrame, candidates: list[str]) -> float:
+    if stmt_df is None or stmt_df.empty:
+        return 0.0
+    for cand in candidates:
+        for idx_label in stmt_df.index:
+            if cand.lower() in str(idx_label).lower():
+                row_vals = pd.to_numeric(stmt_df.loc[idx_label], errors="coerce").dropna()
+                if not row_vals.empty:
+                    return float(row_vals.iloc[0])
+    return 0.0
+
+
+@st.cache_data(ttl=3600)
+def fetch_cashflow_debt_metrics(ticker: str) -> dict:
+    tk = ticker.strip().upper()
+    empty_res = {
+        "Ticker": tk,
+        "Operating Cash Flow": 0.00,
+        "Free Cash Flow": 0.00,
+        "Total Debt": 0.00,
+        "Total Cash": 0.00,
+        "Net Debt": 0.00,
+        "Debt / Equity (%)": 0.00,
+    }
+    if yf is None or not tk:
+        return empty_res
+
+    try:
+        t_obj = yf.Ticker(tk)
+        info = t_obj.info or {}
+        cf = t_obj.cashflow
+        bs = t_obj.balance_sheet
+
+        ocf = float(info.get("operatingCashflow") or 0.0)
+        if ocf == 0.0:
+            ocf = _extract_stmt_value(cf, ["Operating Cash Flow", "Total Cash From Operating Activities"])
+
+        fcf = float(info.get("freeCashflow") or 0.0)
+        if fcf == 0.0:
+            capex = _extract_stmt_value(cf, ["Capital Expenditure", "Capital Expenditures"])
+            if ocf != 0.0 or capex != 0.0:
+                fcf = ocf + capex if capex < 0 else ocf - capex
+
+        total_debt = float(info.get("totalDebt") or 0.0)
+        if total_debt == 0.0:
+            total_debt = _extract_stmt_value(bs, ["Total Debt", "Long Term Debt And Capital Lease Obligation"])
+
+        total_cash = float(info.get("totalCash") or 0.0)
+        if total_cash == 0.0:
+            total_cash = _extract_stmt_value(
+                bs,
+                ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
+            )
+
+        net_debt = total_debt - total_cash
+
+        dte_raw = info.get("debtToEquity")
+        if dte_raw is not None and pd.notna(dte_raw):
+            dte_pct = float(dte_raw)
+        else:
+            equity = _extract_stmt_value(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest"])
+            dte_pct = (total_debt / equity * 100.0) if equity and equity != 0 else 0.0
+
+        return {
+            "Ticker": tk,
+            "Operating Cash Flow": round(ocf, 2),
+            "Free Cash Flow": round(fcf, 2),
+            "Total Debt": round(total_debt, 2),
+            "Total Cash": round(total_cash, 2),
+            "Net Debt": round(net_debt, 2),
+            "Debt / Equity (%)": round(dte_pct, 2),
+        }
+    except Exception:
+        return empty_res
 
 
 def _gh_headers(token: str) -> dict[str, str]:
@@ -497,12 +595,13 @@ c4.metric("Total Market Value", f"${filtered['Market Value'].sum():,.2f}" if "Ma
 
 st.divider()
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📈 Analyst: Total Stocks vs Date",
     "🔄 Stock Increase / Decrease (Buy / Sell)",
     "💰 Market Cap / Value Table",
     "📋 Stock List",
     "🕵️ OpenInsider Buy / Sell",
+    "💵 Cashflow & Debt",
 ])
 
 with tab1:
@@ -846,3 +945,64 @@ with tab5:
         height=500,
         column_config=_build_number_column_config(analysis_table),
     )
+
+with tab6:
+    st.subheader(f"Cashflow & Debt Analysis ({selected_date})")
+    st.caption("Checks Operating Cash Flow, Free Cash Flow, Total Debt, Total Cash, Net Debt, and Debt / Equity (%)")
+
+    if yf is None:
+        st.warning("Install `yfinance` in `requirements.txt` (`yfinance>=0.2.40`) to load live cashflow and debt figures.")
+    else:
+        cf_tickers = sorted(filtered["Ticker"].dropna().astype(str).str.strip().unique())
+        c_sel, c_btn = st.columns([3, 1])
+        with c_sel:
+            chosen_cf_ticker = st.selectbox(
+                "Choose Stock to Inspect Cashflow & Debt",
+                cf_tickers if cf_tickers else ["MSFT"],
+                key="cf_debt_ticker_select",
+            )
+        with c_btn:
+            st.write("")
+            st.write("")
+            load_cf_table = st.button("📥 Load Cashflow & Debt Table", use_container_width=True)
+
+        single_cf = fetch_cashflow_debt_metrics(chosen_cf_ticker)
+        m_ocf, m_fcf, m_debt, m_ndebt = st.columns(4)
+        m_ocf.metric("Operating Cash Flow", f"{single_cf['Operating Cash Flow']:,.2f}")
+        m_fcf.metric("Free Cash Flow", f"{single_cf['Free Cash Flow']:,.2f}")
+        m_debt.metric("Total Debt", f"{single_cf['Total Debt']:,.2f}")
+        m_ndebt.metric("Net Debt", f"{single_cf['Net Debt']:,.2f}")
+
+        st.divider()
+        st.subheader(f"Holdings Cashflow & Debt Table ({selected_date})")
+
+        if "cf_debt_cache" not in st.session_state:
+            st.session_state["cf_debt_cache"] = {}
+        cf_cache_key = f"{selected_date}|{oi_max_tickers_table}|{','.join(cf_tickers[:int(oi_max_tickers_table)])}"
+
+        if load_cf_table or cf_cache_key not in st.session_state["cf_debt_cache"]:
+            top_cf = filtered.sort_values("Weight (%)", ascending=False).head(int(oi_max_tickers_table)).copy()
+            cf_rows = []
+            cf_prog = st.progress(0.0)
+            tot_cf = max(len(top_cf), 1)
+            for idx_c, (_, r_c) in enumerate(top_cf.iterrows()):
+                tk_c = str(r_c.get("Ticker", "")).strip()
+                cf_rows.append(fetch_cashflow_debt_metrics(tk_c))
+                cf_prog.progress((idx_c + 1) / tot_cf)
+            cf_prog.empty()
+            st.session_state["cf_debt_cache"][cf_cache_key] = pd.DataFrame(cf_rows)
+
+        cf_metrics_df = st.session_state["cf_debt_cache"].get(cf_cache_key, pd.DataFrame())
+        base_cf_df = filtered.sort_values("Weight (%)", ascending=False).head(int(oi_max_tickers_table)).copy()
+        if not cf_metrics_df.empty:
+            cf_merged = pd.merge(base_cf_df, cf_metrics_df, on="Ticker", how="left")
+        else:
+            cf_merged = base_cf_df
+
+        st.dataframe(
+            cf_merged,
+            use_container_width=True,
+            hide_index=True,
+            height=500,
+            column_config=_build_number_column_config(cf_merged),
+        )
