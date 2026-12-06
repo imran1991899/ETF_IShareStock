@@ -1,6 +1,9 @@
 import glob
+import io
 import os
+import re
 import time
+from urllib.parse import quote_plus
 import pandas as pd
 import plotly.express as px
 import requests
@@ -24,6 +27,207 @@ DEFAULT_OWNER = st.secrets.get("GITHUB_OWNER", "imran1991899")
 DEFAULT_REPO = st.secrets.get("GITHUB_REPO", "ETF_IShareStock")
 DEFAULT_WORKFLOW = st.secrets.get("GITHUB_WORKFLOW", "daily_download.yml")
 DEFAULT_REF = st.secrets.get("GITHUB_REF", "main")
+
+OPENINSIDER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Referer": "http://openinsider.com/",
+}
+
+
+def build_openinsider_url(ticker: str, max_results: int = 100) -> str:
+    clean_tk = quote_plus(ticker.strip().upper())
+    return (
+        f"http://openinsider.com/screener?s={clean_tk}&o=&pl=&ph=&ll=&lh=&fd=0&fdr=&td=0&tdr="
+        f"&fdlyl=&fdlyh=&daysago=&xp=1&xs=1&vl=&vh=&ocl=&och=&sic1=-1&sicl=100&sich=9999"
+        f"&grp=0&nfl=&nfh=&nil=&nih=&nol=&noh=&v2l=&v2h=&oc2l=&oc2h=&sortcol=0&cnt={max_results}&page=1"
+    )
+
+
+def _parse_openinsider_html(html_text: str, ticker: str) -> pd.DataFrame:
+    if not html_text or "<table" not in html_text.lower():
+        return pd.DataFrame()
+
+    try:
+        tables = pd.read_html(io.StringIO(html_text))
+    except Exception:
+        return pd.DataFrame()
+
+    target_tbl = None
+    for tbl in tables:
+        cols = [str(c).strip() for c in tbl.columns]
+        if any("Trade Type" in c for c in cols) and any("Insider Name" in c for c in cols):
+            target_tbl = tbl.copy()
+            break
+
+    if target_tbl is None or target_tbl.empty:
+        return pd.DataFrame()
+
+    target_tbl.columns = [re.sub(r"\s+", " ", str(c).strip()) for c in target_tbl.columns]
+
+    # Normalize column names
+    rename_map = {}
+    for c in target_tbl.columns:
+        cl = c.lower()
+        if "filing date" in cl:
+            rename_map[c] = "Filing Date"
+        elif "trade date" in cl:
+            rename_map[c] = "Trade Date"
+        elif cl == "ticker":
+            rename_map[c] = "Ticker"
+        elif "insider name" in cl:
+            rename_map[c] = "Insider Name"
+        elif cl == "title":
+            rename_map[c] = "Title"
+        elif "trade type" in cl:
+            rename_map[c] = "Trade Type"
+        elif cl == "price":
+            rename_map[c] = "Price"
+        elif cl == "qty":
+            rename_map[c] = "Qty"
+        elif cl == "owned":
+            rename_map[c] = "Owned"
+        elif "own" in cl and ("Δ" in c or "delta" in cl or "%" in c):
+            rename_map[c] = "Delta Own"
+        elif cl == "value":
+            rename_map[c] = "Value"
+
+    target_tbl = target_tbl.rename(columns=rename_map)
+
+    if "Trade Type" not in target_tbl.columns:
+        return pd.DataFrame()
+
+    target_tbl["Ticker_Queried"] = ticker.strip().upper()
+    if "Ticker" not in target_tbl.columns:
+        target_tbl["Ticker"] = ticker.strip().upper()
+
+    for dt_col in ["Trade Date", "Filing Date"]:
+        if dt_col in target_tbl.columns:
+            target_tbl[f"{dt_col}_dt"] = pd.to_datetime(
+                target_tbl[dt_col].astype(str).str.strip().str.slice(0, 10),
+                errors="coerce",
+            )
+
+    for num_col in ["Price", "Qty", "Owned", "Value"]:
+        if num_col in target_tbl.columns:
+            target_tbl[num_col] = (
+                target_tbl[num_col]
+                .astype(str)
+                .str.replace("$", "", regex=False)
+                .str.replace("+", "", regex=False)
+                .str.replace(",", "", regex=False)
+                .str.strip()
+            )
+            target_tbl[num_col] = pd.to_numeric(target_tbl[num_col], errors="coerce").fillna(0.0)
+
+    def _side(t_val: str) -> str:
+        s = str(t_val).upper()
+        if s.startswith("P") or "PURCHASE" in s:
+            return "Buy"
+        if s.startswith("S") or "SALE" in s:
+            return "Sell"
+        return "Other"
+
+    target_tbl["Insider_Side"] = target_tbl["Trade Type"].apply(_side)
+    return target_tbl
+
+
+def _fetch_openinsider_via_chromium(ticker: str, max_results: int = 100) -> str:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return ""
+
+    url = build_openinsider_url(ticker, max_results=max_results)
+    html_out = ""
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            page = browser.new_page(user_agent=OPENINSIDER_HEADERS["User-Agent"])
+            page.set_default_timeout(20000)
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_timeout(1500)
+
+            # Fill Tickers input and click Search if present
+            ticker_input = page.locator("input[name='s'], input[placeholder*='Symbol' i], input[placeholder*='Ticker' i]").first
+            if ticker_input.count() > 0:
+                ticker_input.fill(ticker.strip().upper())
+                search_btn = page.locator("input[type='submit'][value*='Search' i], button:has-text('Search')").first
+                if search_btn.count() > 0:
+                    search_btn.click(timeout=5000)
+                    page.wait_for_timeout(1500)
+
+            html_out = page.content()
+            browser.close()
+    except Exception:
+        return ""
+    return html_out
+
+
+@st.cache_data(ttl=900)
+def fetch_openinsider_ticker(ticker: str, use_chromium_fallback: bool = False, max_results: int = 100) -> pd.DataFrame:
+    tk = ticker.strip().upper()
+    if not tk:
+        return pd.DataFrame()
+
+    url = build_openinsider_url(tk, max_results=max_results)
+    html_text = ""
+    try:
+        resp = requests.get(url, headers=OPENINSIDER_HEADERS, timeout=20)
+        if resp.status_code == 200:
+            html_text = resp.text
+    except Exception:
+        html_text = ""
+
+    df_oi = _parse_openinsider_html(html_text, tk)
+    if df_oi.empty and use_chromium_fallback:
+        chromium_html = _fetch_openinsider_via_chromium(tk, max_results=max_results)
+        df_oi = _parse_openinsider_html(chromium_html, tk)
+
+    return df_oi
+
+
+def summarize_insider_for_date(
+    oi_df: pd.DataFrame,
+    target_date_str: str,
+    window_days: int = 0,
+    date_basis: str = "Trade Date",
+) -> tuple[int, int, int, pd.DataFrame]:
+    if oi_df.empty:
+        return 0, 0, 0, pd.DataFrame()
+
+    col_dt = f"{date_basis}_dt"
+    if col_dt not in oi_df.columns:
+        col_dt = "Trade Date_dt" if "Trade Date_dt" in oi_df.columns else "Filing Date_dt"
+
+    if col_dt not in oi_df.columns:
+        return 0, 0, 0, pd.DataFrame()
+
+    target_ts = pd.to_datetime(target_date_str, errors="coerce")
+    if pd.isna(target_ts):
+        return 0, 0, 0, pd.DataFrame()
+
+    valid = oi_df.dropna(subset=[col_dt]).copy()
+    if window_days <= 0:
+        matched = valid[valid[col_dt].dt.normalize() == target_ts.normalize()].copy()
+    else:
+        delta = pd.Timedelta(days=int(window_days))
+        matched = valid[(valid[col_dt] >= target_ts - delta) & (valid[col_dt] <= target_ts + delta)].copy()
+
+    if matched.empty:
+        return 0, 0, 0, pd.DataFrame()
+
+    buyers_df = matched[matched["Insider_Side"] == "Buy"]
+    sellers_df = matched[matched["Insider_Side"] == "Sell"]
+
+    name_col = "Insider Name" if "Insider Name" in matched.columns else matched.columns[0]
+    num_buyers = int(buyers_df[name_col].nunique()) if not buyers_df.empty else 0
+    num_sellers = int(sellers_df[name_col].nunique()) if not sellers_df.empty else 0
+    net_insiders = num_buyers - num_sellers
+    return num_buyers, num_sellers, net_insiders, matched
 
 
 def _gh_headers(token: str) -> dict[str, str]:
@@ -253,6 +457,13 @@ with st.sidebar:
     locations = sorted(df_curr["Location"].dropna().unique()) if "Location" in df_curr.columns else []
     sel_locations = st.multiselect("Location", locations, default=locations)
 
+    st.divider()
+    st.header("OpenInsider Settings")
+    oi_date_basis = st.selectbox("Date Column", ["Trade Date", "Filing Date"], index=0)
+    oi_window_days = st.number_input("Date Window (± Days from Selected Date)", min_value=0, max_value=365, value=30, step=1)
+    oi_use_chromium = st.checkbox("Use Chromium Fallback if Blocked", value=False)
+    oi_max_tickers_table = st.slider("Top Tickers to Enrich in Table", min_value=5, max_value=50, value=15, step=5)
+
 filtered = df_curr.copy()
 if sel_sectors and "Sector" in filtered.columns:
     filtered = filtered[filtered["Sector"].isin(sel_sectors)]
@@ -267,11 +478,12 @@ c4.metric("Total Market Value", f"${filtered['Market Value'].sum():,.2f}" if "Ma
 
 st.divider()
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "📈 Analyst: Total Stocks vs Date",
     "🔄 Stock Increase / Decrease (Buy / Sell)",
     "💰 Market Cap / Value Table",
     "📋 Stock List",
+    "🕵️ OpenInsider Buy / Sell",
 ])
 
 with tab1:
@@ -494,4 +706,118 @@ with tab4:
         hide_index=True,
         height=550,
         column_config=_build_number_column_config(all_table),
+    )
+
+with tab5:
+    st.subheader(f"OpenInsider Buy & Sell Analysis ({selected_date})")
+    st.caption(
+        f"Checks `http://openinsider.com` for stock tickers on **{selected_date}** "
+        f"(Basis: **{oi_date_basis}**, Window: **±{oi_window_days} day(s)**)"
+    )
+
+    available_oi_tickers = sorted(filtered["Ticker"].dropna().astype(str).str.strip().unique())
+    col_pick, col_btn = st.columns([3, 1])
+    with col_pick:
+        chosen_oi_ticker = st.selectbox(
+            "Choose Stock to Check Insider Buy & Sell",
+            available_oi_tickers if available_oi_tickers else ["MSFT"],
+            index=0,
+        )
+    with col_btn:
+        st.write("")
+        st.write("")
+        load_table_insider = st.button("📥 Load Table Insider Counts", use_container_width=True)
+
+    oi_single_df = fetch_openinsider_ticker(chosen_oi_ticker, use_chromium_fallback=oi_use_chromium)
+    b_cnt, s_cnt, net_cnt, matched_trades = summarize_insider_for_date(
+        oi_single_df,
+        target_date_str=selected_date,
+        window_days=int(oi_window_days),
+        date_basis=oi_date_basis,
+    )
+
+    o1, o2, o3, o4 = st.columns(4)
+    o1.metric("🟢 Insider Buyers (Purchase)", f"{float(b_cnt):,.2f}")
+    o2.metric("🔴 Insider Sellers (Sale)", f"{float(s_cnt):,.2f}")
+    o3.metric("⚖️ Net Insider (Buyers - Sellers)", f"{float(net_cnt):,.2f}")
+    o4.metric("Total Matched Trades", f"{float(len(matched_trades)):,.2f}")
+
+    st.markdown(f"[Open {chosen_oi_ticker} on OpenInsider]({build_openinsider_url(chosen_oi_ticker)})")
+
+    if not matched_trades.empty:
+        disp_cols = [
+            c
+            for c in [
+                "Filing Date",
+                "Trade Date",
+                "Ticker",
+                "Insider Name",
+                "Title",
+                "Trade Type",
+                "Insider_Side",
+                "Price",
+                "Qty",
+                "Owned",
+                "Delta Own",
+                "Value",
+            ]
+            if c in matched_trades.columns
+        ]
+        oi_disp = matched_trades[disp_cols]
+        st.dataframe(
+            oi_disp,
+            use_container_width=True,
+            hide_index=True,
+            column_config=_build_number_column_config(oi_disp),
+        )
+    else:
+        st.info(
+            f"No insider trades found for **{chosen_oi_ticker}** on **{selected_date}** "
+            f"(±{oi_window_days} day(s) by {oi_date_basis}). Try increasing the window days in the sidebar or checking a ticker with recent filings."
+        )
+
+    st.divider()
+    st.subheader(f"Holdings Table with Insider Buyers & Sellers ({selected_date})")
+
+    if "oi_summary_cache" not in st.session_state:
+        st.session_state["oi_summary_cache"] = {}
+    cache_key = f"{selected_date}|{oi_date_basis}|{oi_window_days}|{oi_use_chromium}|{oi_max_tickers_table}"
+
+    if load_table_insider or cache_key not in st.session_state["oi_summary_cache"]:
+        top_for_oi = filtered.sort_values("Weight (%)", ascending=False).head(int(oi_max_tickers_table)).copy()
+        summary_rows = []
+        progress_bar = st.progress(0.0)
+        total_t = max(len(top_for_oi), 1)
+        for idx_r, (_, r_item) in enumerate(top_for_oi.iterrows()):
+            tk_val = str(r_item.get("Ticker", "")).strip()
+            tk_oi = fetch_openinsider_ticker(tk_val, use_chromium_fallback=oi_use_chromium)
+            nb, ns, nnet, _ = summarize_insider_for_date(
+                tk_oi,
+                target_date_str=selected_date,
+                window_days=int(oi_window_days),
+                date_basis=oi_date_basis,
+            )
+            summary_rows.append({
+                "Ticker": tk_val,
+                "Insider Buyers": round(float(nb), 2),
+                "Insider Sellers": round(float(ns), 2),
+                "Net Insider (Buyers - Sellers)": round(float(nnet), 2),
+            })
+            progress_bar.progress((idx_r + 1) / total_t)
+        progress_bar.empty()
+        st.session_state["oi_summary_cache"][cache_key] = pd.DataFrame(summary_rows)
+
+    oi_counts_df = st.session_state["oi_summary_cache"].get(cache_key, pd.DataFrame())
+    base_analysis_df = filtered.sort_values("Weight (%)", ascending=False).head(int(oi_max_tickers_table)).copy()
+    if not oi_counts_df.empty:
+        analysis_table = pd.merge(base_analysis_df, oi_counts_df, on="Ticker", how="left")
+    else:
+        analysis_table = base_analysis_df
+
+    st.dataframe(
+        analysis_table,
+        use_container_width=True,
+        hide_index=True,
+        height=500,
+        column_config=_build_number_column_config(analysis_table),
     )
