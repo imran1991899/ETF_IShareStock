@@ -4,6 +4,7 @@ import os
 import re
 import time
 from urllib.parse import quote_plus
+from bs4 import BeautifulSoup
 import pandas as pd
 import plotly.express as px
 import requests
@@ -34,6 +35,7 @@ OPENINSIDER_HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
     "Referer": "http://openinsider.com/",
 }
 
@@ -47,30 +49,50 @@ def build_openinsider_url(ticker: str, max_results: int = 100) -> str:
     )
 
 
+def _clean_cell_text(val: str) -> str:
+    return re.sub(r"\s+", " ", str(val).replace("\xa0", " ")).strip()
+
+
 def _parse_openinsider_html(html_text: str, ticker: str) -> pd.DataFrame:
     if not html_text or "<table" not in html_text.lower():
         return pd.DataFrame()
 
-    try:
-        tables = pd.read_html(io.StringIO(html_text))
-    except Exception:
-        return pd.DataFrame()
+    soup = BeautifulSoup(html_text, "html.parser")
+    target_table = None
 
-    target_tbl = None
-    for tbl in tables:
-        cols = [str(c).strip() for c in tbl.columns]
-        if any("Trade Type" in c for c in cols) and any("Insider Name" in c for c in cols):
-            target_tbl = tbl.copy()
+    for tbl in soup.find_all("table"):
+        header_cells = [_clean_cell_text(th.get_text(" ", strip=True)) for th in tbl.find_all("th")]
+        joined_h = " ".join(header_cells).lower()
+        if "trade type" in joined_h and ("insider name" in joined_h or "ticker" in joined_h):
+            target_table = tbl
             break
 
-    if target_tbl is None or target_tbl.empty:
+    if target_table is None:
         return pd.DataFrame()
 
-    target_tbl.columns = [re.sub(r"\s+", " ", str(c).strip()) for c in target_tbl.columns]
+    headers = [_clean_cell_text(th.get_text(" ", strip=True)) for th in target_table.find_all("th")]
+    rows_data = []
+    for tr in target_table.find_all("tr"):
+        tds = tr.find_all("td")
+        if not tds:
+            continue
+        cells = [_clean_cell_text(td.get_text(" ", strip=True)) for td in tds]
+        if len(cells) >= 6:
+            rows_data.append(cells)
 
-    # Normalize column names
+    if not rows_data:
+        return pd.DataFrame()
+
+    max_len = max(len(r) for r in rows_data)
+    if len(headers) < max_len:
+        headers.extend([f"Col_{i}" for i in range(len(headers), max_len)])
+    elif len(headers) > max_len:
+        headers = headers[:max_len]
+
+    df_oi = pd.DataFrame(rows_data, columns=headers)
+
     rename_map = {}
-    for c in target_tbl.columns:
+    for c in df_oi.columns:
         cl = c.lower()
         if "filing date" in cl:
             rename_map[c] = "Filing Date"
@@ -95,44 +117,42 @@ def _parse_openinsider_html(html_text: str, ticker: str) -> pd.DataFrame:
         elif cl == "value":
             rename_map[c] = "Value"
 
-    target_tbl = target_tbl.rename(columns=rename_map)
+    df_oi = df_oi.rename(columns=rename_map)
 
-    if "Trade Type" not in target_tbl.columns:
+    if "Trade Type" not in df_oi.columns:
         return pd.DataFrame()
 
-    target_tbl["Ticker_Queried"] = ticker.strip().upper()
-    if "Ticker" not in target_tbl.columns:
-        target_tbl["Ticker"] = ticker.strip().upper()
+    df_oi["Ticker_Queried"] = ticker.strip().upper()
+    if "Ticker" not in df_oi.columns:
+        df_oi["Ticker"] = ticker.strip().upper()
 
     for dt_col in ["Trade Date", "Filing Date"]:
-        if dt_col in target_tbl.columns:
-            target_tbl[f"{dt_col}_dt"] = pd.to_datetime(
-                target_tbl[dt_col].astype(str).str.strip().str.slice(0, 10),
-                errors="coerce",
-            )
+        if dt_col in df_oi.columns:
+            date_part = df_oi[dt_col].astype(str).str.extract(r"(\d{4}-\d{2}-\d{2})")[0]
+            df_oi[f"{dt_col}_dt"] = pd.to_datetime(date_part, errors="coerce")
 
     for num_col in ["Price", "Qty", "Owned", "Value"]:
-        if num_col in target_tbl.columns:
-            target_tbl[num_col] = (
-                target_tbl[num_col]
+        if num_col in df_oi.columns:
+            df_oi[num_col] = (
+                df_oi[num_col]
                 .astype(str)
                 .str.replace("$", "", regex=False)
                 .str.replace("+", "", regex=False)
                 .str.replace(",", "", regex=False)
                 .str.strip()
             )
-            target_tbl[num_col] = pd.to_numeric(target_tbl[num_col], errors="coerce").fillna(0.0)
+            df_oi[num_col] = pd.to_numeric(df_oi[num_col], errors="coerce").fillna(0.0)
 
     def _side(t_val: str) -> str:
-        s = str(t_val).upper()
+        s = _clean_cell_text(t_val).upper()
         if s.startswith("P") or "PURCHASE" in s:
             return "Buy"
         if s.startswith("S") or "SALE" in s:
             return "Sell"
         return "Other"
 
-    target_tbl["Insider_Side"] = target_tbl["Trade Type"].apply(_side)
-    return target_tbl
+    df_oi["Insider_Side"] = df_oi["Trade Type"].apply(_side)
+    return df_oi
 
 
 def _fetch_openinsider_via_chromium(ticker: str, max_results: int = 100) -> str:
@@ -151,7 +171,6 @@ def _fetch_openinsider_via_chromium(ticker: str, max_results: int = 100) -> str:
             page.goto(url, wait_until="domcontentloaded")
             page.wait_for_timeout(1500)
 
-            # Fill Tickers input and click Search if present
             ticker_input = page.locator("input[name='s'], input[placeholder*='Symbol' i], input[placeholder*='Ticker' i]").first
             if ticker_input.count() > 0:
                 ticker_input.fill(ticker.strip().upper())
@@ -200,8 +219,8 @@ def summarize_insider_for_date(
         return 0, 0, 0, pd.DataFrame()
 
     col_dt = f"{date_basis}_dt"
-    if col_dt not in oi_df.columns:
-        col_dt = "Trade Date_dt" if "Trade Date_dt" in oi_df.columns else "Filing Date_dt"
+    if col_dt not in oi_df.columns or oi_df[col_dt].isna().all():
+        col_dt = "Trade Date_dt" if ("Trade Date_dt" in oi_df.columns and not oi_df["Trade Date_dt"].isna().all()) else "Filing Date_dt"
 
     if col_dt not in oi_df.columns:
         return 0, 0, 0, pd.DataFrame()
@@ -744,6 +763,12 @@ with tab5:
 
     st.markdown(f"[Open {chosen_oi_ticker} on OpenInsider]({build_openinsider_url(chosen_oi_ticker)})")
 
+    if not oi_single_df.empty:
+        col_dt_check = f"{oi_date_basis}_dt"
+        latest_oi_dt = oi_single_df[col_dt_check].max() if col_dt_check in oi_single_df.columns else pd.NaT
+        latest_dt_str = latest_oi_dt.strftime("%Y-%m-%d") if pd.notna(latest_oi_dt) else "N/A"
+        st.caption(f"Fetched {len(oi_single_df)} total OpenInsider rows for `{chosen_oi_ticker}` (latest `{oi_date_basis}`: `{latest_dt_str}`).")
+
     if not matched_trades.empty:
         disp_cols = [
             c
@@ -773,7 +798,7 @@ with tab5:
     else:
         st.info(
             f"No insider trades found for **{chosen_oi_ticker}** on **{selected_date}** "
-            f"(±{oi_window_days} day(s) by {oi_date_basis}). Try increasing the window days in the sidebar or checking a ticker with recent filings."
+            f"(±{oi_window_days} day(s) by {oi_date_basis}). Try increasing **Date Window (± Days from Selected Date)** in the sidebar."
         )
 
     st.divider()
