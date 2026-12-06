@@ -2,9 +2,9 @@ name: Daily iShares ISWD Holdings Update
 
 on:
   schedule:
-    # Runs Monday to Friday at 08:00 UTC (4:00 PM MYT)
-    - cron: "0 8 * * 1-5"
-  workflow_dispatch: # Allows manual trigger anytime from GitHub UI
+    # Runs EVERY day at 08:00 UTC (4:00 PM MYT)
+    - cron: "0 8 * * *"
+  workflow_dispatch: # Allows triggering from GitHub UI or Streamlit button
 
 permissions:
   contents: write
