@@ -1,4 +1,4 @@
-name: Daily ISWD File Download
+name: Daily ISWD Chromium Download
 
 on:
   schedule:
@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  download-daily:
+  download-with-chromium:
     runs-on: ubuntu-latest
 
     steps:
@@ -22,22 +22,25 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas requests
+          pip install pandas playwright
 
-      - name: Download today's ISWD file
+      - name: Install Chromium browser
+        run: python -m playwright install chromium --with-deps
+
+      - name: Open iShares in Chromium, read "As of" dates & download files
         run: python download_daily.py
 
-      - name: Commit and push daily file
+      - name: Commit and push downloaded files
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add data/
           if git diff --staged --quiet; then
-            echo "No new changes to commit."
+            echo "No new downloaded files to commit."
           else
-            git commit -m "chore: download ISWD file ($(date -u +'%Y-%m-%d'))"
+            git commit -m "chore: download ISWD holdings via Chromium ($(date -u +'%Y-%m-%d'))"
             git push
           fi
