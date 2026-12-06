@@ -146,6 +146,11 @@ def _classify_trade_action(row: pd.Series) -> str:
     return "➖ Unchanged"
 
 
+def _build_number_column_config(df: pd.DataFrame) -> dict:
+    num_cols = df.select_dtypes(include=["number"]).columns
+    return {col: st.column_config.NumberColumn(col, format="%,.2f") for col in num_cols}
+
+
 if "action_status" not in st.session_state:
     st.session_state["action_status"] = None
 
@@ -256,8 +261,8 @@ if sel_locations and "Location" in filtered.columns:
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Selected Date", selected_date)
-c2.metric("Stocks Count", f"{len(filtered):,}")
-c3.metric("Total Weight (%)", f"{filtered['Weight (%)'].sum():.2f}%" if "Weight (%)" in filtered.columns else "0.00%")
+c2.metric("Stocks Count", f"{float(len(filtered)):,.2f}")
+c3.metric("Total Weight (%)", f"{filtered['Weight (%)'].sum():,.2f}%" if "Weight (%)" in filtered.columns else "0.00%")
 c4.metric("Total Market Value", f"${filtered['Market Value'].sum():,.2f}" if "Market Value" in filtered.columns else "$0.00")
 
 st.divider()
@@ -276,10 +281,10 @@ with tab1:
         eq_count = int((dt_df["Asset Class"] == "Equity").sum()) if "Asset Class" in dt_df.columns else len(dt_df)
         rows.append({
             "Date": dt_k,
-            "Total Stocks": len(dt_df),
-            "Equity Stocks": eq_count,
-            "Total Weight (%)": round(dt_df["Weight (%)"].sum(), 2) if "Weight (%)" in dt_df.columns else 0.0,
-            "Total Market Value": round(dt_df["Market Value"].sum(), 2) if "Market Value" in dt_df.columns else 0.0,
+            "Total Stocks": round(float(len(dt_df)), 2),
+            "Equity Stocks": round(float(eq_count), 2),
+            "Total Weight (%)": round(float(dt_df["Weight (%)"].sum()), 2) if "Weight (%)" in dt_df.columns else 0.00,
+            "Total Market Value": round(float(dt_df["Market Value"].sum()), 2) if "Market Value" in dt_df.columns else 0.00,
             "Top Stock": dt_df.nlargest(1, "Weight (%)").iloc[0]["Ticker"] if not dt_df.empty else "",
         })
     summary_df = pd.DataFrame(rows)
@@ -292,10 +297,16 @@ with tab1:
         markers=True,
         title="Total Stocks vs Date Across Downloaded Files",
     )
-    fig_stocks.update_layout(xaxis_title="Date", yaxis_title="Number of Stocks", height=420)
+    fig_stocks.update_traces(hovertemplate="%{y:,.2f}")
+    fig_stocks.update_layout(xaxis_title="Date", yaxis_title="Number of Stocks", yaxis_tickformat=",.2f", height=420)
     st.plotly_chart(fig_stocks, use_container_width=True)
 
-    st.dataframe(summary_df, use_container_width=True, hide_index=True)
+    st.dataframe(
+        summary_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config=_build_number_column_config(summary_df),
+    )
 
 with tab2:
     st.subheader(f"Each Stock Increase / Decrease (Buy / Sell): {selected_date}" + (f" vs {compare_date}" if compare_date else ""))
@@ -309,16 +320,16 @@ with tab2:
         merged = pd.merge(df_curr[cols], df_prev[p_cols], on="Ticker", how="outer", suffixes=("_curr", "_prev"))
         merged["Name_display"] = merged["Name_curr"].fillna(merged["Name_prev"])
         merged["Sector_display"] = merged["Sector_curr"].fillna(merged["Sector_prev"])
-        merged["Shares Change"] = merged["Shares_curr"].fillna(0.0) - merged["Shares_prev"].fillna(0.0)
+        merged["Shares Change"] = (merged["Shares_curr"].fillna(0.0) - merged["Shares_prev"].fillna(0.0)).round(2)
         merged["Shares Change (%)"] = merged.apply(
-            lambda r: ((r["Shares_curr"] - r["Shares_prev"]) / r["Shares_prev"] * 100.0)
+            lambda r: round(((r["Shares_curr"] - r["Shares_prev"]) / r["Shares_prev"] * 100.0), 2)
             if pd.notna(r.get("Shares_prev")) and r.get("Shares_prev", 0.0) != 0 and pd.notna(r.get("Shares_curr"))
             else None,
             axis=1,
         )
-        merged["Weight Diff (%)"] = merged["Weight (%)_curr"].fillna(0.0) - merged["Weight (%)_prev"].fillna(0.0)
+        merged["Weight Diff (%)"] = (merged["Weight (%)_curr"].fillna(0.0) - merged["Weight (%)_prev"].fillna(0.0)).round(2)
         if "Market Value_curr" in merged.columns and "Market Value_prev" in merged.columns:
-            merged["Market Value Change"] = merged["Market Value_curr"].fillna(0.0) - merged["Market Value_prev"].fillna(0.0)
+            merged["Market Value Change"] = (merged["Market Value_curr"].fillna(0.0) - merged["Market Value_prev"].fillna(0.0)).round(2)
 
         merged["Action (Purchase / Sell)"] = merged.apply(_classify_trade_action, axis=1)
 
@@ -342,10 +353,10 @@ with tab2:
         rem_count = int((merged["Action (Purchase / Sell)"] == "🔴 Full Sell (Removed)").sum())
 
         s1, s2, s3, s4 = st.columns(4)
-        s1.metric("📈 Increase (Buy)", inc_count)
-        s2.metric("📉 Decrease (Sell)", dec_count)
-        s3.metric("🟢 New Buy", new_count)
-        s4.metric("🔴 Full Sell", rem_count)
+        s1.metric("📈 Increase (Buy)", f"{float(inc_count):,.2f}")
+        s2.metric("📉 Decrease (Sell)", f"{float(dec_count):,.2f}")
+        s3.metric("🟢 New Buy", f"{float(new_count):,.2f}")
+        s4.metric("🔴 Full Sell", f"{float(rem_count):,.2f}")
 
         show_cols = [
             "Ticker",
@@ -364,7 +375,7 @@ with tab2:
             show_cols.append("Market Value Change")
         show_cols = [c for c in show_cols if c in view_changes.columns]
 
-        st.dataframe(
+        changes_table = (
             view_changes[show_cols]
             .sort_values("Shares Change", key=lambda s: s.abs(), ascending=False)
             .rename(
@@ -376,10 +387,14 @@ with tab2:
                     "Weight (%)_prev": f"Weight ({compare_date})",
                     "Weight (%)_curr": f"Weight ({selected_date})",
                 }
-            ),
+            )
+        )
+        st.dataframe(
+            changes_table,
             use_container_width=True,
             hide_index=True,
             height=450,
+            column_config=_build_number_column_config(changes_table),
         )
 
         st.divider()
@@ -394,17 +409,24 @@ with tab2:
                     r0 = sub.iloc[0]
                     hist_rows.append({
                         "Date": dt_k,
-                        "Shares": float(r0.get("Shares", 0.0)),
-                        "Price": float(r0.get("Price", 0.0)),
-                        "Market Value": float(r0.get("Market Value", 0.0)),
-                        "Weight (%)": float(r0.get("Weight (%)", 0.0)),
+                        "Shares": round(float(r0.get("Shares", 0.0)), 2),
+                        "Price": round(float(r0.get("Price", 0.0)), 2),
+                        "Market Value": round(float(r0.get("Market Value", 0.0)), 2),
+                        "Weight (%)": round(float(r0.get("Weight (%)", 0.0)), 2),
                     })
             if hist_rows:
                 tk_df = pd.DataFrame(hist_rows)
-                tk_df["Shares Diff vs Prev"] = tk_df["Shares"].diff()
-                st.dataframe(tk_df, use_container_width=True, hide_index=True)
+                tk_df["Shares Diff vs Prev"] = tk_df["Shares"].diff().round(2)
+                st.dataframe(
+                    tk_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config=_build_number_column_config(tk_df),
+                )
                 if len(tk_df) > 1:
                     fig_tk = px.line(tk_df, x="Date", y="Shares", markers=True, title=f"{chosen_ticker} — Shares Across Dates")
+                    fig_tk.update_traces(hovertemplate="%{y:,.2f}")
+                    fig_tk.update_layout(yaxis_tickformat=",.2f")
                     st.plotly_chart(fig_tk, use_container_width=True)
 
 with tab3:
@@ -447,11 +469,13 @@ with tab3:
         if c in mcap_df.columns
     ]
     sort_col = "Market Value" if "Market Value" in mcap_df.columns else "Weight (%)"
+    mcap_table = mcap_df[mcap_cols].sort_values(sort_col, ascending=False)
     st.dataframe(
-        mcap_df[mcap_cols].sort_values(sort_col, ascending=False),
+        mcap_table,
         use_container_width=True,
         hide_index=True,
         height=550,
+        column_config=_build_number_column_config(mcap_table),
     )
 
 with tab4:
@@ -463,4 +487,11 @@ with tab4:
             out["Ticker"].astype(str).str.contains(q, case=False, na=False)
             | out["Name"].astype(str).str.contains(q, case=False, na=False)
         ]
-    st.dataframe(out.sort_values("Weight (%)", ascending=False), use_container_width=True, hide_index=True, height=550)
+    all_table = out.sort_values("Weight (%)", ascending=False)
+    st.dataframe(
+        all_table,
+        use_container_width=True,
+        hide_index=True,
+        height=550,
+        column_config=_build_number_column_config(all_table),
+    )
