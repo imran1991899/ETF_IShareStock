@@ -15,12 +15,12 @@ BASE_ISHARES_AJAX_URL = (
     "ishares-msci-world-islamic-ucits-etf/1506575576011.ajax"
 )
 
-# Historical dates visible in the iShares "AS OF" dropdown (YYYYMMDD format)
-HISTORICAL_AS_OF_DATES = [
-    "20251231",  # 31/Dec/2025
-    "20260930",  # 30/Sept/2026
-    "20261130",  # 30/Nov/2026
-    "20261203",  # 03/Dec/2026
+# Fallback historical dates seen on the iShares "AS OF" dropdown (YYYYMMDD)
+FALLBACK_HISTORICAL_DATES = [
+    "20251231",
+    "20260930",
+    "20261130",
+    "20261203",
 ]
 
 HEADERS = {
@@ -28,9 +28,10 @@ HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/csv,application/vnd.ms-excel,text/html,application/xhtml+xml,*/*;q=0.8",
-    "Accept-Language": "en-GB,en;q=0.9",
+    "Accept": "text/csv,text/plain,application/vnd.ms-excel,text/html,*/*;q=0.8",
+    "Accept-Language": "en-GB,en-US;q=0.9,en;q=0.8",
     "Referer": PRODUCT_PAGE_URL,
+    "Connection": "keep-alive",
 }
 
 DATA_DIR = "data"
@@ -42,9 +43,32 @@ def create_session() -> requests.Session:
     session.headers.update(HEADERS)
     try:
         session.get(PRODUCT_PAGE_URL, timeout=30)
-    except Exception as e:
-        print(f"Note: Initial product page warm-up request had issue: {e}")
+    except Exception as exc:
+        print(f"Warm-up request note: {exc}")
     return session
+
+
+def discover_dropdown_dates(session: requests.Session) -> list[str]:
+    """Attempt to extract YYYYMMDD dates from the iShares product page HTML."""
+    found_dates: set[str] = set(FALLBACK_HISTORICAL_DATES)
+    try:
+        resp = session.get(PRODUCT_PAGE_URL, timeout=30)
+        if resp.status_code == 200:
+            html = resp.text
+            # Match 8-digit dates in option values or asOfDate params
+            for m in re.findall(r"(?:asOfDate=|value=[\"']?)(202[4-9][01][0-9][0-3][0-9])", html):
+                found_dates.add(m)
+            # Match dates like 03/Dec/2026 or 30/Sept/2026
+            for m in re.findall(r"\b([0-9]{1,2}/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)/202[4-9])\b", html):
+                cleaned = m.replace("Sept", "Sep")
+                try:
+                    dt = datetime.strptime(cleaned, "%d/%b/%Y")
+                    found_dates.add(dt.strftime("%Y%m%d"))
+                except ValueError:
+                    pass
+    except Exception as exc:
+        print(f"Date discovery note: {exc}")
+    return sorted(found_dates)
 
 
 def _extract_as_of_date(lines: list[str], as_of_yyyymmdd: str | None) -> str:
@@ -53,8 +77,8 @@ def _extract_as_of_date(lines: list[str], as_of_yyyymmdd: str | None) -> str:
     else:
         default_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    for line in lines[:25]:
-        if "Fund Holdings as of" in line or "Holdings as of" in line or "As of" in line:
+    for line in lines[:30]:
+        if any(k in line for k in ("Fund Holdings as of", "Holdings as of", "As of")):
             match = re.search(r"([0-9]{1,2}[/-][A-Za-z]{3,4}[/-][0-9]{4})", line)
             if match:
                 date_str = match.group(1).replace("-", "/").replace("Sept", "Sep")
@@ -70,73 +94,53 @@ def _extract_as_of_date(lines: list[str], as_of_yyyymmdd: str | None) -> str:
     return default_date
 
 
-def _parse_delimited_text(raw_text: str, as_of_yyyymmdd: str | None) -> tuple[pd.DataFrame, str] | None:
+def parse_raw_holdings(
+    content: bytes,
+    as_of_yyyymmdd: str | None = None,
+    override_date: str | None = None,
+) -> tuple[pd.DataFrame, str]:
+    """Parse raw CSV, TSV, semicolon-delimited, HTML table, or Excel bytes from iShares."""
+    raw_text = content.decode("utf-8-sig", errors="replace")
     lines = raw_text.splitlines()
-    as_of_date = _extract_as_of_date(lines, as_of_yyyymmdd)
+    as_of_date = override_date or _extract_as_of_date(lines, as_of_yyyymmdd)
 
-    header_idx = None
-    detected_sep = ","
-    for i, line in enumerate(lines):
+    # 1. Try delimited text formats first
+    for idx, line in enumerate(lines):
         normalized = line.replace('"', "").replace("'", "")
-        parts_comma = [p.strip() for p in normalized.split(",")]
-        parts_tab = [p.strip() for p in normalized.split("\t")]
-        parts_semi = [p.strip() for p in normalized.split(";")]
+        for sep in (",", "\t", ";"):
+            cols = [c.strip() for c in normalized.split(sep)]
+            if "Ticker" in cols and "Name" in cols:
+                body = "\n".join(lines[idx:])
+                df = pd.read_csv(io.StringIO(body), sep=sep)
+                return _clean_holdings_df(df, as_of_date), as_of_date
 
-        if "Ticker" in parts_comma and "Name" in parts_comma:
-            header_idx = i
-            detected_sep = ","
-            break
-        if "Ticker" in parts_tab and "Name" in parts_tab:
-            header_idx = i
-            detected_sep = "\t"
-            break
-        if "Ticker" in parts_semi and "Name" in parts_semi:
-            header_idx = i
-            detected_sep = ";"
-            break
-
-    if header_idx is None:
-        return None
-
-    body = "\n".join(lines[header_idx:])
-    df = pd.read_csv(io.StringIO(body), sep=detected_sep)
-    return df, as_of_date
-
-
-def _parse_html_or_excel(content: bytes, as_of_yyyymmdd: str | None) -> tuple[pd.DataFrame, str] | None:
-    default_date = (
-        datetime.strptime(as_of_yyyymmdd, "%Y%m%d").strftime("%Y-%m-%d")
-        if as_of_yyyymmdd
-        else datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    )
-
-    # Try HTML tables first (sometimes .ajax or .xls returns an HTML table)
-    text_sample = content[:4096].decode("utf-8", errors="ignore").lower()
-    if "<table" in text_sample or "<html" in text_sample:
+    # 2. Try HTML table fallback
+    snippet = raw_text[:4096].lower()
+    if "<table" in snippet or "<html" in snippet:
         try:
             tables = pd.read_html(io.BytesIO(content))
             for tbl in tables:
                 cols = [str(c).strip() for c in tbl.columns]
                 if "Ticker" in cols and "Name" in cols:
-                    return tbl, default_date
+                    return _clean_holdings_df(tbl, as_of_date), as_of_date
         except Exception:
             pass
 
-    # Try Excel formats if openpyxl/xlrd are installed
+    # 3. Try Excel fallback
     for engine in ("openpyxl", "xlrd"):
         try:
             xls_df = pd.read_excel(io.BytesIO(content), engine=engine)
-            # Find row containing 'Ticker' and 'Name'
-            for idx, row in xls_df.iterrows():
+            for r_idx, row in xls_df.iterrows():
                 vals = [str(v).strip() for v in row.values]
                 if "Ticker" in vals and "Name" in vals:
-                    new_df = xls_df.iloc[idx + 1 :].copy()
-                    new_df.columns = vals
-                    return new_df, default_date
+                    sub = xls_df.iloc[r_idx + 1 :].copy()
+                    sub.columns = vals
+                    return _clean_holdings_df(sub, as_of_date), as_of_date
         except Exception:
             continue
 
-    return None
+    preview = " | ".join(lines[:5])[:250]
+    raise ValueError(f"Could not locate holdings table header (asOfDate={as_of_yyyymmdd}). Preview: {preview}")
 
 
 def _clean_holdings_df(df: pd.DataFrame, as_of_date: str) -> pd.DataFrame:
@@ -147,7 +151,8 @@ def _clean_holdings_df(df: pd.DataFrame, as_of_date: str) -> pd.DataFrame:
         raise ValueError(f"Missing Ticker/Name columns. Found: {list(df.columns)}")
 
     df = df.dropna(subset=["Ticker", "Name"]).copy()
-    df = df[df["Ticker"].astype(str).str.strip().isin(["", "-", "nan", "NaN", "None"]) == False]
+    invalid_tickers = {"", "-", "nan", "NaN", "None", "null"}
+    df = df[~df["Ticker"].astype(str).str.strip().isin(invalid_tickers)].copy()
 
     numeric_cols = [
         "Weight (%)",
@@ -162,9 +167,7 @@ def _clean_holdings_df(df: pd.DataFrame, as_of_date: str) -> pd.DataFrame:
             df[col] = (
                 df[col]
                 .astype(str)
-                .str.replace("USD", "", regex=False)
-                .str.replace("EUR", "", regex=False)
-                .str.replace("GBP", "", regex=False)
+                .str.replace(r"\b(USD|EUR|GBP|JPY|CHF)\b", "", regex=True)
                 .str.replace(",", "", regex=False)
                 .str.replace("%", "", regex=False)
                 .str.strip()
@@ -180,71 +183,83 @@ def fetch_and_parse(
     session: requests.Session | None = None,
 ) -> tuple[pd.DataFrame, str]:
     sess = session or create_session()
+    last_error: Exception | None = None
 
-    attempts = [
-        {"fileType": "csv", "fileName": "ISWD_holdings", "dataType": "fund"},
-        {"fileType": "xls", "fileName": "ISWD_holdings", "dataType": "fund"},
-    ]
-
-    last_preview = ""
-    last_status = None
-    last_ctype = ""
-
-    for params in attempts:
+    for file_type in ("csv", "xls"):
+        params = {
+            "fileType": file_type,
+            "fileName": "ISWD_holdings",
+            "dataType": "fund",
+        }
         if as_of_yyyymmdd:
             params["asOfDate"] = as_of_yyyymmdd
 
         resp = sess.get(BASE_ISHARES_AJAX_URL, params=params, timeout=30)
-        last_status = resp.status_code
-        last_ctype = resp.headers.get("Content-Type", "")
-        raw_text = resp.content.decode("utf-8-sig", errors="replace")
-        last_preview = " | ".join(raw_text.splitlines()[:5])[:300]
-
         if resp.status_code != 200:
+            last_error = ValueError(f"HTTP {resp.status_code} for asOfDate={as_of_yyyymmdd}, fileType={file_type}")
             continue
 
-        parsed = _parse_delimited_text(raw_text, as_of_yyyymmdd)
-        if parsed is None:
-            parsed = _parse_html_or_excel(resp.content, as_of_yyyymmdd)
+        try:
+            df, as_of_date = parse_raw_holdings(resp.content, as_of_yyyymmdd=as_of_yyyymmdd)
+            if not df.empty:
+                return df, as_of_date
+        except Exception as exc:
+            last_error = exc
 
-        if parsed is not None:
-            raw_df, as_of_date = parsed
-            clean_df = _clean_holdings_df(raw_df, as_of_date)
-            if not clean_df.empty:
-                return clean_df, as_of_date
-
-    raise ValueError(
-        f"Could not locate holdings table header (asOfDate={as_of_yyyymmdd}, "
-        f"status={last_status}, content_type={last_ctype}). Preview: {last_preview}"
-    )
+    raise ValueError(str(last_error) if last_error else f"Failed to fetch asOfDate={as_of_yyyymmdd}")
 
 
-def sync_all_holdings() -> str:
+def save_snapshot(df: pd.DataFrame, date_str: str, update_latest: bool = False) -> str:
+    os.makedirs(HISTORY_DIR, exist_ok=True)
+    snapshot_path = os.path.join(HISTORY_DIR, f"{date_str}.csv")
+    df.to_csv(snapshot_path, index=False)
+    if update_latest:
+        latest_path = os.path.join(DATA_DIR, "latest_holdings.csv")
+        df.to_csv(latest_path, index=False)
+    return snapshot_path
+
+
+def sync_all_holdings() -> list[str]:
     os.makedirs(HISTORY_DIR, exist_ok=True)
     session = create_session()
+    saved_dates: list[str] = []
 
-    # 1. Backfill dropdown dates if not yet saved
-    for hist_code in HISTORICAL_AS_OF_DATES:
-        formatted_date = datetime.strptime(hist_code, "%Y%m%d").strftime("%Y-%m-%d")
-        snapshot_path = os.path.join(HISTORY_DIR, f"{formatted_date}.csv")
-        if not os.path.exists(snapshot_path):
-            try:
-                df_hist, parsed_date = fetch_and_parse(hist_code, session=session)
-                out_path = os.path.join(HISTORY_DIR, f"{parsed_date}.csv")
-                df_hist.to_csv(out_path, index=False)
-                print(f"Backfilled {len(df_hist)} holdings -> {out_path}")
-            except Exception as e:
-                print(f"Warning: Could not backfill {hist_code}: {e}")
+    target_codes = discover_dropdown_dates(session)
+    for code in target_codes:
+        formatted = datetime.strptime(code, "%Y%m%d").strftime("%Y-%m-%d")
+        snap_file = os.path.join(HISTORY_DIR, f"{formatted}.csv")
+        if os.path.exists(snap_file):
+            saved_dates.append(formatted)
+            continue
+        try:
+            df_hist, parsed_date = fetch_and_parse(code, session=session)
+            save_snapshot(df_hist, parsed_date, update_latest=False)
+            saved_dates.append(parsed_date)
+            print(f"Saved {len(df_hist)} holdings -> {parsed_date}")
+        except Exception as exc:
+            print(f"Warning: Could not fetch {code}: {exc}")
 
-    # 2. Fetch the latest/current date available on iShares
-    df_latest, latest_date = fetch_and_parse(None, session=session)
-    latest_path = os.path.join(DATA_DIR, "latest_holdings.csv")
-    latest_snapshot_path = os.path.join(HISTORY_DIR, f"{latest_date}.csv")
+    # Attempt current/unfiltered latest holdings
+    try:
+        df_latest, latest_date = fetch_and_parse(None, session=session)
+        save_snapshot(df_latest, latest_date, update_latest=True)
+        if latest_date not in saved_dates:
+            saved_dates.append(latest_date)
+        print(f"Updated latest holdings ({len(df_latest)} rows) -> {latest_date}")
+    except Exception as exc:
+        print(f"Warning: Could not fetch unfiltered latest holdings: {exc}")
+        if saved_dates:
+            latest_known = sorted(saved_dates)[-1]
+            latest_df = pd.read_csv(os.path.join(HISTORY_DIR, f"{latest_known}.csv"))
+            latest_df.to_csv(os.path.join(DATA_DIR, "latest_holdings.csv"), index=False)
 
-    df_latest.to_csv(latest_path, index=False)
-    df_latest.to_csv(latest_snapshot_path, index=False)
-    print(f"Updated latest holdings ({len(df_latest)} rows) for {latest_date} -> {latest_snapshot_path}")
-    return latest_date
+    if not saved_dates:
+        raise RuntimeError(
+            "Unable to download holdings from iShares automatically (likely blocked by iShares WAF on runner IP). "
+            "Upload/commit CSV files manually via the Streamlit dashboard or run from a local network."
+        )
+
+    return sorted(saved_dates)
 
 
 if __name__ == "__main__":
