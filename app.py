@@ -347,6 +347,236 @@ def fetch_cashflow_debt_metrics(ticker: str) -> dict:
         return empty_res
 
 
+def _fmt_short_money(val: float) -> str:
+    if pd.isna(val) or val == 0:
+        return "USD 0"
+    sign = "-" if val < 0 else ""
+    av = abs(float(val))
+    if av >= 1e12:
+        return f"{sign}USD {av / 1e12:.2f}T"
+    if av >= 1e9:
+        return f"{sign}USD {av / 1e9:.1f}B"
+    if av >= 1e6:
+        return f"{sign}USD {av / 1e6:.1f}M"
+    return f"{sign}USD {av:,.0f}"
+
+
+@st.cache_data(ttl=1800)
+def fetch_watchlist_row_data(
+    ticker: str,
+    name: str,
+    sector: str,
+    location: str,
+    etf_price: float,
+    etf_weight: float,
+    shares_delta_pct: float | None,
+    use_chromium_fallback: bool = False,
+) -> dict:
+    tk = ticker.strip().upper()
+
+    # 1. OpenInsider status
+    oi_df = fetch_openinsider_ticker(tk, use_chromium_fallback=use_chromium_fallback, max_results=50)
+    insider_status = "⚠️ TIADA REKOD"
+    top_holder_txt = f"ISWD Weight ({etf_weight:.2f}%)"
+    if not oi_df.empty:
+        recent_oi = oi_df.head(15)
+        buys = recent_oi[recent_oi["Insider_Side"] == "Buy"]
+        sells = recent_oi[recent_oi["Insider_Side"] == "Sell"]
+        if len(sells) >= 4 and len(buys) == 0:
+            insider_status = "🚨 JUALAN UTAMA"
+        elif len(sells) > 0 and len(buys) == 0:
+            insider_status = "⚠️ FAIL FORM 4"
+        elif len(buys) > 0:
+            insider_status = "✅ AKTIF (Belian Insider)"
+        else:
+            insider_status = "❌ TIADA JUALAN"
+
+    # 2. YFinance fundamentals, technicals, splits & news
+    mcap_val = 0.0
+    mcap_str = "N/A"
+    split_status = "✅ BERSIH"
+    price_indicator = f"USD {etf_price:,.2f}" if etf_price > 0 else "Tiada Maklumat"
+    entry_zone = "Perlu Semakan"
+    latest_news = "Tiada berita terkini"
+    tech_forecast = "Neutral"
+    action_note = "Pantau"
+    debt_str = "N/A"
+    cash_str = "N/A"
+    de_ratio_str = "N/A"
+    official_fig = "N/A"
+    health_status = "⚠️ PERLU SEMAKAN"
+    ev_ebit = 0.0
+    net_debt_ebitda = 0.0
+    tier_score = 0
+
+    if yf is not None and tk:
+        try:
+            t_obj = yf.Ticker(tk)
+            info = t_obj.info or {}
+
+            # Top Institutional / Major Holder
+            try:
+                inst_df = t_obj.institutional_holders
+                if inst_df is not None and not inst_df.empty:
+                    holder_col = "Holder" if "Holder" in inst_df.columns else inst_df.columns[0]
+                    pct_col = next((c for c in inst_df.columns if "%" in str(c) or "pct" in str(c).lower()), None)
+                    h_name = str(inst_df.iloc[0][holder_col])
+                    if pct_col and pd.notna(inst_df.iloc[0][pct_col]):
+                        p_val = float(inst_df.iloc[0][pct_col])
+                        p_disp = p_val * 100.0 if p_val <= 1.0 else p_val
+                        top_holder_txt = f"{h_name} ({p_disp:.1f}%)"
+                    else:
+                        top_holder_txt = h_name
+            except Exception:
+                pass
+
+            # Market Cap
+            mcap_val = float(info.get("marketCap") or 0.0)
+            if mcap_val > 0:
+                tier_tag = "Mega Cap" if mcap_val >= 200e9 else ("Large Cap" if mcap_val >= 10e9 else ("Mid Cap" if mcap_val >= 2e9 else "Small Cap"))
+                mcap_str = f"{_fmt_short_money(mcap_val)} ({tier_tag})"
+
+            # Stock Split check (last 365 days)
+            try:
+                splits = t_obj.splits
+                if splits is not None and not splits.empty:
+                    last_split_dt = pd.to_datetime(splits.index[-1]).tz_localize(None)
+                    if (pd.Timestamp.now() - last_split_dt).days <= 365:
+                        split_status = f"⚠️ SPLIT ({last_split_dt.strftime('%Y-%m-%d')})"
+            except Exception:
+                pass
+
+            # Price & Moving Averages
+            curr_p = float(info.get("currentPrice") or info.get("regularMarketPrice") or etf_price or 0.0)
+            ma50 = float(info.get("fiftyDayAverage") or 0.0)
+            ma200 = float(info.get("twoHundredDayAverage") or 0.0)
+            low52 = float(info.get("fiftyTwoWeekLow") or 0.0)
+            high52 = float(info.get("fiftyTwoWeekHigh") or 0.0)
+
+            if curr_p > 0:
+                if ma50 > 0 and ma200 > 0:
+                    if curr_p > ma50 > ma200:
+                        trend_txt = "Uptrend di atas MA50/200"
+                        tech_forecast = "Bullish"
+                        tier_score += 2
+                    elif curr_p > ma200:
+                        trend_txt = "Bertahan atas MA200"
+                        tech_forecast = "Bullish / Pullback"
+                        tier_score += 1
+                    elif curr_p < ma50 < ma200:
+                        trend_txt = "Downtrend bawah MA200"
+                        tech_forecast = "Bearish"
+                        tier_score -= 2
+                    else:
+                        trend_txt = "Sideways / Konsolidasi"
+                        tech_forecast = "Neutral"
+                else:
+                    trend_txt = "Harga Semasa"
+                price_indicator = f"USD {curr_p:,.2f} ({trend_txt})"
+
+                z_low = round(ma200 if (ma200 > 0 and ma200 < curr_p) else curr_p * 0.92, 2)
+                z_high = round(ma50 if (ma50 > 0 and ma50 <= curr_p * 1.02) else curr_p * 0.98, 2)
+                if z_low > z_high:
+                    z_low, z_high = z_high, z_low
+                entry_zone = f"USD {z_low:,.2f} – USD {z_high:,.2f} (Zon Sokongan)"
+
+            # Latest News
+            try:
+                news_list = t_obj.news or []
+                if news_list:
+                    first_n = news_list[0]
+                    title_n = first_n.get("title") or first_n.get("content", {}).get("title") or ""
+                    if title_n:
+                        latest_news = title_n[:75] + ("..." if len(title_n) > 75 else "")
+            except Exception:
+                pass
+
+            # Debt, Cash, FCF, Valuation Ratios
+            cf_dict = fetch_cashflow_debt_metrics(tk)
+            tot_debt = cf_dict["Total Debt"]
+            tot_cash = cf_dict["Total Cash"]
+            fcf_val = cf_dict["Free Cash Flow"]
+            net_debt = cf_dict["Net Debt"]
+            dte_pct = cf_dict["Debt / Equity (%)"]
+
+            debt_str = _fmt_short_money(tot_debt)
+            cash_str = _fmt_short_money(tot_cash)
+            de_ratio_str = f"{dte_pct / 100.0:.2f}x" if dte_pct else "0.00x"
+
+            ev = float(info.get("enterpriseValue") or 0.0)
+            ebitda = float(info.get("ebitda") or 0.0)
+            ebit = float(info.get("ebit") or ebitda or 0.0)
+            if ev > 0 and ebit > 0:
+                ev_ebit = round(ev / ebit, 1)
+            if ebitda > 0:
+                net_debt_ebitda = round(net_debt / ebitda, 1)
+
+            rev_growth = info.get("revenueGrowth")
+            eps_val = info.get("trailingEps")
+            rev_txt = f"Rev {rev_growth * 100:+.1f}% YoY" if rev_growth is not None else "Laporan Kewangan"
+            eps_txt = f" | EPS {eps_val:.2f}" if eps_val is not None else ""
+            official_fig = f"Terkini ({rev_txt}{eps_txt})"
+
+            # Financial Health & Tier Classification
+            if fcf_val > 0 and net_debt <= 0:
+                health_status = "✅ SANGAT SIHAT (Net Cash)"
+                tier_score += 3
+            elif fcf_val > 0 and (dte_pct < 120 or net_debt_ebitda < 2.5):
+                health_status = "✅ SIHAT"
+                tier_score += 2
+            elif fcf_val < 0 and dte_pct > 200:
+                health_status = "❌ BAHAYA (Hutang Tinggi)"
+                tier_score -= 3
+            else:
+                health_status = "⚠️ BERISIKO"
+                tier_score -= 1
+
+            if shares_delta_pct is not None and shares_delta_pct > 0:
+                tier_score += 1
+
+        except Exception:
+            pass
+
+    if tier_score >= 4 and "SIHAT" in health_status and "Bullish" in tech_forecast:
+        tier_label = "Tier 1A (Premium / Buy)"
+        action_note = "Hold / Accumulate"
+    elif tier_score >= 2:
+        tier_label = "Tier 1B (Pantau Rapat)"
+        action_note = "Accumulate pada zon sokongan"
+    elif tier_score >= 0:
+        tier_label = "Tier 2 (Sederhana)"
+        action_note = "Pantau / Tunggu Breakout"
+    elif tier_score >= -2:
+        tier_label = "Tier 3 (Pantau Jauh)"
+        action_note = "Tunggu dasar / Elak kejar"
+    else:
+        tier_label = "❌ PANGKAH"
+        action_note = "JANGAN BELI / JANGAN ENTRY"
+
+    return {
+        "Ticker": tk,
+        "Nama Syarikat": name,
+        "Sektor": sector,
+        "Tier Watchlist": tier_label,
+        "Pemegang Saham Terbesar (% Pegangan)": top_holder_txt,
+        "Status Fail Form 4 SEC (Jualan Insider)": insider_status,
+        "Saiz Pasaran": mcap_str,
+        "Status Split": split_status,
+        "Harga Semasa / Indikator": price_indicator,
+        "Zon Harga Beli (Entry)": entry_zone,
+        "Berita Terbaru (News)": latest_news,
+        "Ramalan Teknikal": tech_forecast,
+        "Catatan Tindakan": action_note,
+        "Jumlah Hutang": debt_str,
+        "Kecairan Tunai (Cash)": cash_str,
+        "Nisbah Hutang (D/E)": de_ratio_str,
+        "Angka Rasmi": official_fig,
+        "Status & Kesihatan": health_status,
+        "EV/EBIT": round(float(ev_ebit), 2),
+        "Net Debt/EBITDAX (Adjusted)": round(float(net_debt_ebitda), 2),
+    }
+
+
 def _gh_headers(token: str) -> dict[str, str]:
     return {
         "Authorization": f"Bearer {token}",
@@ -595,8 +825,9 @@ c4.metric("Total Market Value", f"${filtered['Market Value'].sum():,.2f}" if "Ma
 
 st.divider()
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab1, tab_watchlist, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📈 Analyst: Total Stocks vs Date",
+    "🎯 Watchlist Buy Suggestions",
     "🔄 Stock Increase / Decrease (Buy / Sell)",
     "💰 Market Cap / Value Table",
     "📋 Stock List",
@@ -637,6 +868,193 @@ with tab1:
         hide_index=True,
         column_config=_build_number_column_config(summary_df),
     )
+
+with tab_watchlist:
+    st.subheader(f"🎯 Watchlist Cadangan Beli & Analisis Fundamental / Teknikal ({selected_date})")
+    st.caption(
+        "Menilai pegangan saham mengikut Tier Watchlist, Pemegang Saham Terbesar, Fail Form 4 SEC (OpenInsider), "
+        "Saiz Pasaran, Status Split, Zon Harga Beli (Entry), Hutang/Tunai, dan Nisbah EV/EBIT serta Net Debt/EBITDAX."
+    )
+
+    wl_ctrl1, wl_ctrl2, wl_ctrl3 = st.columns([2, 2, 1])
+    with wl_ctrl1:
+        wl_top_n = st.slider(
+            "Bilangan Saham Teratas untuk Dianalisis",
+            min_value=5,
+            max_value=50,
+            value=min(15, max(5, len(filtered))),
+            step=5,
+            key="wl_top_n_slider",
+        )
+    with wl_ctrl2:
+        wl_custom_tickers = st.text_input(
+            "Tambah Ticker Tambahan (asingkan dengan koma, cth: NVDA, MSFT, ORCL)",
+            value="",
+            key="wl_custom_tickers_input",
+        )
+    with wl_ctrl3:
+        st.write("")
+        st.write("")
+        run_wl_btn = st.button("🔄 Jana / Kemaskini Watchlist", use_container_width=True, type="primary")
+
+    # Compute share change % vs compare_date if available
+    share_delta_map: dict[str, float] = {}
+    if compare_date is not None and "Shares" in df_curr.columns and "Shares" in snapshots[compare_date].columns:
+        df_prev_wl = snapshots[compare_date][["Ticker", "Shares"]].rename(columns={"Shares": "Shares_prev"})
+        df_m_wl = pd.merge(df_curr[["Ticker", "Shares"]], df_prev_wl, on="Ticker", how="left")
+        for _, rw in df_m_wl.iterrows():
+            sp = rw.get("Shares_prev")
+            sc = rw.get("Shares")
+            if pd.notna(sp) and sp != 0 and pd.notna(sc):
+                share_delta_map[str(rw["Ticker"]).strip().upper()] = (sc - sp) / sp * 100.0
+
+    base_wl = filtered.sort_values("Weight (%)", ascending=False).head(int(wl_top_n)).copy()
+    target_items: list[dict] = []
+    seen_tks: set[str] = set()
+
+    for _, r_wl in base_wl.iterrows():
+        tk_item = str(r_wl.get("Ticker", "")).strip().upper()
+        if tk_item and tk_item not in seen_tks:
+            seen_tks.add(tk_item)
+            target_items.append({
+                "Ticker": tk_item,
+                "Name": str(r_wl.get("Name", tk_item)),
+                "Sector": str(r_wl.get("Sector", "-")),
+                "Location": str(r_wl.get("Location", "-")),
+                "Price": float(r_wl.get("Price", 0.0) or 0.0),
+                "Weight": float(r_wl.get("Weight (%)", 0.0) or 0.0),
+            })
+
+    if wl_custom_tickers.strip():
+        for raw_tk in wl_custom_tickers.split(","):
+            c_tk = raw_tk.strip().upper()
+            if c_tk and c_tk not in seen_tks:
+                seen_tks.add(c_tk)
+                match_curr = df_curr[df_curr["Ticker"].astype(str).str.upper() == c_tk]
+                if not match_curr.empty:
+                    r_m = match_curr.iloc[0]
+                    target_items.append({
+                        "Ticker": c_tk,
+                        "Name": str(r_m.get("Name", c_tk)),
+                        "Sector": str(r_m.get("Sector", "-")),
+                        "Location": str(r_m.get("Location", "-")),
+                        "Price": float(r_m.get("Price", 0.0) or 0.0),
+                        "Weight": float(r_m.get("Weight (%)", 0.0) or 0.0),
+                    })
+                else:
+                    target_items.append({
+                        "Ticker": c_tk,
+                        "Name": c_tk,
+                        "Sector": "Custom Watchlist",
+                        "Location": "-",
+                        "Price": 0.0,
+                        "Weight": 0.0,
+                    })
+
+    if "watchlist_cache" not in st.session_state:
+        st.session_state["watchlist_cache"] = {}
+    wl_cache_key = f"{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+
+    if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
+        wl_rows = []
+        wl_prog = st.progress(0.0)
+        tot_wl = max(len(target_items), 1)
+        for idx_w, item_w in enumerate(target_items):
+            tk_w = item_w["Ticker"]
+            wl_rows.append(
+                fetch_watchlist_row_data(
+                    ticker=tk_w,
+                    name=item_w["Name"],
+                    sector=item_w["Sector"],
+                    location=item_w["Location"],
+                    etf_price=item_w["Price"],
+                    etf_weight=item_w["Weight"],
+                    shares_delta_pct=share_delta_map.get(tk_w),
+                    use_chromium_fallback=oi_use_chromium,
+                )
+            )
+            wl_prog.progress((idx_w + 1) / tot_wl)
+        wl_prog.empty()
+        st.session_state["watchlist_cache"][wl_cache_key] = pd.DataFrame(wl_rows)
+
+    wl_df = st.session_state["watchlist_cache"].get(wl_cache_key, pd.DataFrame())
+
+    if not wl_df.empty:
+        f_col1, f_col2, f_col3 = st.columns([2, 2, 2])
+        with f_col1:
+            all_tiers = sorted(wl_df["Tier Watchlist"].unique())
+            sel_tiers = st.multiselect("Tapis Tier Watchlist", all_tiers, default=all_tiers, key="wl_tier_filter")
+        with f_col2:
+            all_health = sorted(wl_df["Status & Kesihatan"].unique())
+            sel_health = st.multiselect("Tapis Status & Kesihatan", all_health, default=all_health, key="wl_health_filter")
+        with f_col3:
+            wl_search_txt = st.text_input("Cari Ticker / Syarikat / Catatan", "", key="wl_search_txt")
+
+        wl_view = wl_df[
+            wl_df["Tier Watchlist"].isin(sel_tiers) & wl_df["Status & Kesihatan"].isin(sel_health)
+        ].copy()
+
+        if wl_search_txt.strip():
+            wl_view = wl_view[
+                wl_view.apply(
+                    lambda row: wl_search_txt.lower() in " ".join(row.astype(str)).lower(),
+                    axis=1,
+                )
+            ]
+
+        w_m1, w_m2, w_m3, w_m4 = st.columns(4)
+        w_m1.metric("Tier 1A / 1B (Calon Utama)", f"{int(wl_df['Tier Watchlist'].str.contains('Tier 1', na=False).sum())}")
+        w_m2.metric("Tier 2 (Sederhana)", f"{int(wl_df['Tier Watchlist'].str.contains('Tier 2', na=False).sum())}")
+        w_m3.metric("✅ Status Sihat", f"{int(wl_df['Status & Kesihatan'].str.contains('SIHAT', na=False).sum())}")
+        w_m4.metric("❌ Pangkah / Berisiko", f"{int(wl_df['Tier Watchlist'].str.contains('PANGKAH|Tier 3', na=False).sum())}")
+
+        def _style_watchlist_df(df_to_style: pd.DataFrame):
+            def _color_tier(val: str) -> str:
+                s = str(val)
+                if "Tier 1" in s:
+                    return "background-color: #d9ead3; color: #134f5c; font-weight: bold;"
+                if "Tier 2" in s:
+                    return "background-color: #fff2cc; color: #7f6000; font-weight: bold;"
+                if "Tier 3" in s:
+                    return "background-color: #fce5cd; color: #b45f06;"
+                if "PANGKAH" in s:
+                    return "background-color: #f4cccc; color: #990000; font-weight: bold;"
+                return ""
+
+            def _color_health(val: str) -> str:
+                s = str(val)
+                if "SIHAT" in s:
+                    return "background-color: #d9ead3; color: #274e13; font-weight: bold;"
+                if "BERISIKO" in s:
+                    return "background-color: #fff2cc; color: #7f6000; font-weight: bold;"
+                if "BAHAYA" in s:
+                    return "background-color: #f4cccc; color: #990000; font-weight: bold;"
+                return ""
+
+            def _color_insider(val: str) -> str:
+                s = str(val)
+                if "AKTIF" in s or "TIADA JUALAN" in s:
+                    return "color: #274e13; font-weight: bold;"
+                if "JUALAN UTAMA" in s or "FAIL FORM 4" in s:
+                    return "color: #990000; font-weight: bold;"
+                return ""
+
+            styler = df_to_style.style
+            if "Tier Watchlist" in df_to_style.columns:
+                styler = styler.map(_color_tier, subset=["Tier Watchlist"])
+            if "Status & Kesihatan" in df_to_style.columns:
+                styler = styler.map(_color_health, subset=["Status & Kesihatan"])
+            if "Status Fail Form 4 SEC (Jualan Insider)" in df_to_style.columns:
+                styler = styler.map(_color_insider, subset=["Status Fail Form 4 SEC (Jualan Insider)"])
+            return styler
+
+        st.dataframe(
+            _style_watchlist_df(wl_view),
+            use_container_width=True,
+            hide_index=True,
+            height=620,
+            column_config=_build_number_column_config(wl_view),
+        )
 
 with tab2:
     st.subheader(f"Each Stock Increase / Decrease (Buy / Sell): {selected_date}" + (f" vs {compare_date}" if compare_date else ""))
