@@ -49,8 +49,19 @@ def extract_holdings_date(lines: list[str], fallback_date: str | None = None) ->
     return default_dt
 
 
+def is_html_response(text: str) -> bool:
+    sample = text.lstrip("\ufeff \r\n\t")[:250].lower()
+    return sample.startswith("<!doctype html") or sample.startswith("<html")
+
+
 def parse_ishares_csv_bytes(raw_bytes: bytes, fallback_date: str | None = None) -> tuple[pd.DataFrame, str]:
     text = raw_bytes.decode("utf-8-sig", errors="replace")
+    if is_html_response(text):
+        raise ValueError(
+            "iShares returned an HTML page instead of CSV (likely bot/WAF block on automated IP). "
+            "Upload the downloaded CSV in the Streamlit dashboard sidebar."
+        )
+
     lines = text.splitlines()
     holdings_date = extract_holdings_date(lines, fallback_date=fallback_date)
 
@@ -88,7 +99,7 @@ def parse_ishares_csv_bytes(raw_bytes: bytes, fallback_date: str | None = None) 
     return df, holdings_date
 
 
-def download_daily_file() -> tuple[str, int]:
+def download_daily_file() -> tuple[str | None, int]:
     os.makedirs(DAILY_DIR, exist_ok=True)
 
     session = requests.Session()
@@ -98,10 +109,13 @@ def download_daily_file() -> tuple[str, int]:
     except Exception as exc:
         print(f"Session warm-up warning: {exc}")
 
-    resp = session.get(DOWNLOAD_URL, timeout=30)
-    resp.raise_for_status()
-
-    df, holdings_date = parse_ishares_csv_bytes(resp.content)
+    try:
+        resp = session.get(DOWNLOAD_URL, timeout=30)
+        resp.raise_for_status()
+        df, holdings_date = parse_ishares_csv_bytes(resp.content)
+    except Exception as exc:
+        print(f"Skipping automated download: {exc}")
+        return None, 0
 
     daily_path = os.path.join(DAILY_DIR, f"{holdings_date}.csv")
     with open(daily_path, "wb") as f:
