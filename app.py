@@ -131,6 +131,21 @@ def load_daily_files() -> dict[str, pd.DataFrame]:
     return dict(sorted(snapshots.items(), reverse=True))
 
 
+def _classify_trade_action(row: pd.Series) -> str:
+    prev_shares = row.get("Shares_prev")
+    curr_shares = row.get("Shares_curr")
+    if pd.isna(prev_shares) and pd.notna(curr_shares):
+        return "🟢 New Buy"
+    if pd.notna(prev_shares) and pd.isna(curr_shares):
+        return "🔴 Full Sell (Removed)"
+    diff = (curr_shares or 0.0) - (prev_shares or 0.0)
+    if diff > 0:
+        return "📈 Increase (Buy)"
+    if diff < 0:
+        return "📉 Decrease (Sell)"
+    return "➖ Unchanged"
+
+
 if "action_status" not in st.session_state:
     st.session_state["action_status"] = None
 
@@ -247,85 +262,199 @@ c4.metric("Total Market Value", f"${filtered['Market Value'].sum():,.2f}" if "Ma
 
 st.divider()
 
-tab1, tab2, tab3 = st.tabs(["📅 All Downloaded Dates", "🔄 Daily Stock Changes", "📋 Stock List"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "📈 Analyst: Total Stocks vs Date",
+    "🔄 Stock Increase / Decrease (Buy / Sell)",
+    "💰 Market Cap / Value Table",
+    "📋 Stock List",
+])
 
 with tab1:
-    st.subheader("Summary Across Every Downloaded Date")
+    st.subheader("Analyst Graph: Total Stocks vs Date")
     rows = []
     for dt_k, dt_df in sorted(snapshots.items(), reverse=True):
+        eq_count = int((dt_df["Asset Class"] == "Equity").sum()) if "Asset Class" in dt_df.columns else len(dt_df)
         rows.append({
             "Date": dt_k,
-            "Stocks": len(dt_df),
+            "Total Stocks": len(dt_df),
+            "Equity Stocks": eq_count,
             "Total Weight (%)": round(dt_df["Weight (%)"].sum(), 2) if "Weight (%)" in dt_df.columns else 0.0,
             "Total Market Value": round(dt_df["Market Value"].sum(), 2) if "Market Value" in dt_df.columns else 0.0,
             "Top Stock": dt_df.nlargest(1, "Weight (%)").iloc[0]["Ticker"] if not dt_df.empty else "",
         })
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    summary_df = pd.DataFrame(rows)
+    chart_df = summary_df.sort_values("Date")
+
+    fig_stocks = px.line(
+        chart_df,
+        x="Date",
+        y=["Total Stocks", "Equity Stocks"],
+        markers=True,
+        title="Total Stocks vs Date Across Downloaded Files",
+    )
+    fig_stocks.update_layout(xaxis_title="Date", yaxis_title="Number of Stocks", height=420)
+    st.plotly_chart(fig_stocks, use_container_width=True)
+
+    st.dataframe(summary_df, use_container_width=True, hide_index=True)
 
 with tab2:
-    st.subheader(f"Stock Changes on {selected_date}" + (f" vs {compare_date}" if compare_date else ""))
+    st.subheader(f"Each Stock Increase / Decrease (Buy / Sell): {selected_date}" + (f" vs {compare_date}" if compare_date else ""))
     if compare_date is None:
-        st.info("Need at least two downloaded date files to compare daily stock changes.")
+        st.info("Need at least two downloaded date files to compare per-stock increases/decreases (purchases/sells).")
     else:
         df_prev = snapshots[compare_date].copy()
-        cols = [c for c in ["Ticker", "Name", "Sector", "Weight (%)", "Shares", "Price"] if c in df_curr.columns]
-        p_cols = [c for c in ["Ticker", "Name", "Sector", "Weight (%)", "Shares", "Price"] if c in df_prev.columns]
+        cols = [c for c in ["Ticker", "Name", "Sector", "Weight (%)", "Shares", "Price", "Market Value"] if c in df_curr.columns]
+        p_cols = [c for c in ["Ticker", "Name", "Sector", "Weight (%)", "Shares", "Price", "Market Value"] if c in df_prev.columns]
+
         merged = pd.merge(df_curr[cols], df_prev[p_cols], on="Ticker", how="outer", suffixes=("_curr", "_prev"))
+        merged["Name_display"] = merged["Name_curr"].fillna(merged["Name_prev"])
+        merged["Sector_display"] = merged["Sector_curr"].fillna(merged["Sector_prev"])
+        merged["Shares Change"] = merged["Shares_curr"].fillna(0.0) - merged["Shares_prev"].fillna(0.0)
+        merged["Shares Change (%)"] = merged.apply(
+            lambda r: ((r["Shares_curr"] - r["Shares_prev"]) / r["Shares_prev"] * 100.0)
+            if pd.notna(r.get("Shares_prev")) and r.get("Shares_prev", 0.0) != 0 and pd.notna(r.get("Shares_curr"))
+            else None,
+            axis=1,
+        )
         merged["Weight Diff (%)"] = merged["Weight (%)_curr"].fillna(0.0) - merged["Weight (%)_prev"].fillna(0.0)
+        if "Market Value_curr" in merged.columns and "Market Value_prev" in merged.columns:
+            merged["Market Value Change"] = merged["Market Value_curr"].fillna(0.0) - merged["Market Value_prev"].fillna(0.0)
 
-        added = merged[merged["Weight (%)_prev"].isna()]
-        removed = merged[merged["Weight (%)_curr"].isna()]
+        merged["Action (Purchase / Sell)"] = merged.apply(_classify_trade_action, axis=1)
 
-        l_col, r_col = st.columns(2)
-        with l_col:
-            st.markdown(f"#### 🟢 Added Stocks ({len(added)})")
-            if added.empty:
-                st.write("None")
-            else:
-                st.dataframe(
-                    added[["Ticker", "Name_curr", "Sector_curr", "Weight (%)_curr"]].rename(
-                        columns={"Name_curr": "Name", "Sector_curr": "Sector", "Weight (%)_curr": "Weight (%)"}
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-        with r_col:
-            st.markdown(f"#### 🔴 Removed Stocks ({len(removed)})")
-            if removed.empty:
-                st.write("None")
-            else:
-                st.dataframe(
-                    removed[["Ticker", "Name_prev", "Sector_prev", "Weight (%)_prev"]].rename(
-                        columns={"Name_prev": "Name", "Sector_prev": "Sector", "Weight (%)_prev": "Weight (%)"}
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
-                )
+        action_filter = st.multiselect(
+            "Filter by Action",
+            ["🟢 New Buy", "📈 Increase (Buy)", "📉 Decrease (Sell)", "🔴 Full Sell (Removed)", "➖ Unchanged"],
+            default=["🟢 New Buy", "📈 Increase (Buy)", "📉 Decrease (Sell)", "🔴 Full Sell (Removed)"],
+        )
+        stock_search = st.text_input("Search Stock Ticker or Name in Changes", "")
 
-        st.markdown("#### 📊 Top Weight Changes")
-        common = merged.dropna(subset=["Weight (%)_curr", "Weight (%)_prev"]).copy()
-        common["Abs Diff"] = common["Weight Diff (%)"].abs()
-        top_diff = common.sort_values("Abs Diff", ascending=False).head(25)
+        view_changes = merged[merged["Action (Purchase / Sell)"].isin(action_filter)].copy()
+        if stock_search:
+            view_changes = view_changes[
+                view_changes["Ticker"].astype(str).str.contains(stock_search, case=False, na=False)
+                | view_changes["Name_display"].astype(str).str.contains(stock_search, case=False, na=False)
+            ]
+
+        inc_count = int((merged["Action (Purchase / Sell)"] == "📈 Increase (Buy)").sum())
+        dec_count = int((merged["Action (Purchase / Sell)"] == "📉 Decrease (Sell)").sum())
+        new_count = int((merged["Action (Purchase / Sell)"] == "🟢 New Buy").sum())
+        rem_count = int((merged["Action (Purchase / Sell)"] == "🔴 Full Sell (Removed)").sum())
+
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("📈 Increase (Buy)", inc_count)
+        s2.metric("📉 Decrease (Sell)", dec_count)
+        s3.metric("🟢 New Buy", new_count)
+        s4.metric("🔴 Full Sell", rem_count)
+
+        show_cols = [
+            "Ticker",
+            "Name_display",
+            "Sector_display",
+            "Action (Purchase / Sell)",
+            "Shares_prev",
+            "Shares_curr",
+            "Shares Change",
+            "Shares Change (%)",
+            "Weight (%)_prev",
+            "Weight (%)_curr",
+            "Weight Diff (%)",
+        ]
+        if "Market Value Change" in view_changes.columns:
+            show_cols.append("Market Value Change")
+        show_cols = [c for c in show_cols if c in view_changes.columns]
+
         st.dataframe(
-            top_diff[["Ticker", "Name_curr", "Sector_curr", "Weight (%)_prev", "Weight (%)_curr", "Weight Diff (%)"]].rename(
+            view_changes[show_cols]
+            .sort_values("Shares Change", key=lambda s: s.abs(), ascending=False)
+            .rename(
                 columns={
-                    "Name_curr": "Name",
-                    "Sector_curr": "Sector",
+                    "Name_display": "Name",
+                    "Sector_display": "Sector",
+                    "Shares_prev": f"Shares ({compare_date})",
+                    "Shares_curr": f"Shares ({selected_date})",
                     "Weight (%)_prev": f"Weight ({compare_date})",
                     "Weight (%)_curr": f"Weight ({selected_date})",
                 }
             ),
             use_container_width=True,
             hide_index=True,
+            height=450,
         )
 
-    st.divider()
-    top15 = filtered.nlargest(15, "Weight (%)").sort_values("Weight (%)", ascending=True)
-    fig = px.bar(top15, x="Weight (%)", y="Name", orientation="h", text="Weight (%)")
-    fig.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
-    st.plotly_chart(fig, use_container_width=True)
+        st.divider()
+        st.subheader("Single Stock Trend Across All Downloaded Dates")
+        all_tickers = sorted(df_curr["Ticker"].dropna().unique())
+        if all_tickers:
+            chosen_ticker = st.selectbox("Select Ticker to Inspect History", all_tickers)
+            hist_rows = []
+            for dt_k in sorted(snapshots.keys()):
+                sub = snapshots[dt_k][snapshots[dt_k]["Ticker"] == chosen_ticker]
+                if not sub.empty:
+                    r0 = sub.iloc[0]
+                    hist_rows.append({
+                        "Date": dt_k,
+                        "Shares": float(r0.get("Shares", 0.0)),
+                        "Price": float(r0.get("Price", 0.0)),
+                        "Market Value": float(r0.get("Market Value", 0.0)),
+                        "Weight (%)": float(r0.get("Weight (%)", 0.0)),
+                    })
+            if hist_rows:
+                tk_df = pd.DataFrame(hist_rows)
+                tk_df["Shares Diff vs Prev"] = tk_df["Shares"].diff()
+                st.dataframe(tk_df, use_container_width=True, hide_index=True)
+                if len(tk_df) > 1:
+                    fig_tk = px.line(tk_df, x="Date", y="Shares", markers=True, title=f"{chosen_ticker} — Shares Across Dates")
+                    st.plotly_chart(fig_tk, use_container_width=True)
 
 with tab3:
+    st.subheader(f"Market Cap / Position Value Table ({selected_date})")
+    mcap_df = filtered.copy()
+
+    def _size_tier(val: float) -> str:
+        if val >= 50_000_000:
+            return "Mega Position ($50M+)"
+        if val >= 10_000_000:
+            return "Large Position ($10M–$50M)"
+        if val >= 2_000_000:
+            return "Mid Position ($2M–$10M)"
+        return "Small Position (<$2M)"
+
+    if "Market Value" in mcap_df.columns:
+        mcap_df["Position Tier (by Market Value)"] = mcap_df["Market Value"].apply(_size_tier)
+
+    mcap_search = st.text_input("Filter Market Cap Table by Ticker or Name", "")
+    if mcap_search:
+        mcap_df = mcap_df[
+            mcap_df["Ticker"].astype(str).str.contains(mcap_search, case=False, na=False)
+            | mcap_df["Name"].astype(str).str.contains(mcap_search, case=False, na=False)
+        ]
+
+    mcap_cols = [
+        c
+        for c in [
+            "Ticker",
+            "Name",
+            "Sector",
+            "Location",
+            "Market Value",
+            "Position Tier (by Market Value)",
+            "Weight (%)",
+            "Shares",
+            "Price",
+            "Market Currency",
+        ]
+        if c in mcap_df.columns
+    ]
+    sort_col = "Market Value" if "Market Value" in mcap_df.columns else "Weight (%)"
+    st.dataframe(
+        mcap_df[mcap_cols].sort_values(sort_col, ascending=False),
+        use_container_width=True,
+        hide_index=True,
+        height=550,
+    )
+
+with tab4:
     st.subheader(f"All Stocks ({selected_date})")
     q = st.text_input("Search Ticker or Company Name", "")
     out = filtered.copy()
