@@ -1,16 +1,16 @@
-name: Daily iShares ISWD Holdings Update
+name: Daily ISWD File Download
 
 on:
   schedule:
-    # Runs EVERY day at 08:00 UTC (4:00 PM MYT)
+    # Runs every day at 08:00 UTC (4:00 PM MYT)
     - cron: "0 8 * * *"
-  workflow_dispatch: # Allows triggering from GitHub UI or Streamlit button
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  update-holdings:
+  download-daily:
     runs-on: ubuntu-latest
 
     steps:
@@ -27,17 +27,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install pandas requests
 
-      - name: Fetch latest and historical ISWD holdings
-        run: python fetch_holdings.py
+      - name: Download today's ISWD file
+        run: python download_daily.py
 
-      - name: Commit and push updated holdings
+      - name: Commit and push daily file
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
           git add data/
           if git diff --staged --quiet; then
-            echo "No new holdings data to commit."
+            echo "No new changes to commit."
           else
-            git commit -m "chore: update ISWD holdings ($(date -u +'%Y-%m-%d'))"
+            git commit -m "chore: download ISWD file ($(date -u +'%Y-%m-%d'))"
             git push
           fi
