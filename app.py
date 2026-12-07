@@ -1642,7 +1642,7 @@ with tab_watchlist:
         wl_top_n = st.slider(
             "Bilangan Saham Teratas untuk Dianalisis",
             min_value=5,
-            max_value=50,
+            max_value=100,
             value=min(15, max(5, len(filtered))),
             step=5,
             key="wl_top_n_slider",
