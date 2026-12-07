@@ -361,6 +361,21 @@ def _fmt_short_money(val: float) -> str:
     return f"{sign}USD {av:,.0f}"
 
 
+def _build_tradingview_url(ticker: str, exchange_hint: str = "") -> str:
+    tk_clean = ticker.strip().upper()
+    ex_up = (exchange_hint or "").strip().upper()
+    if "NASDAQ" in ex_up:
+        ex_code = "NASDAQ"
+    elif "NYSE" in ex_up:
+        ex_code = "NYSE"
+    elif "AMEX" in ex_up or "ARCA" in ex_up or "BATS" in ex_up:
+        ex_code = ex_up
+    else:
+        ex_code = "NASDAQ"
+    symbol_encoded = quote_plus(f"{ex_code}:{tk_clean}")
+    return f"https://www.tradingview.com/chart/?symbol={symbol_encoded}"
+
+
 @st.cache_data(ttl=1800)
 def fetch_watchlist_row_data(
     ticker: str,
@@ -414,11 +429,15 @@ def fetch_watchlist_row_data(
     liquidity_cell = "❌: N/A"
     de_cell = "❌: N/A"
     health_checks: list[bool] = []
+    tv_url = _build_tradingview_url(tk)
 
     if yf is not None and tk:
         try:
             t_obj = yf.Ticker(tk)
             info = t_obj.info or {}
+
+            ex_raw = str(info.get("exchange") or info.get("fullExchangeName") or "")
+            tv_url = _build_tradingview_url(tk, ex_raw)
 
             # Top Institutional / Major Holder
             try:
@@ -615,9 +634,12 @@ def fetch_watchlist_row_data(
         tier_label = "❌ PANGKAH"
         action_note = "JANGAN BELI / JANGAN ENTRY"
 
+    clean_name_label = re.sub(r"#.*$", "", str(name or tk)).strip() or tk
+    clickable_name_url = f"{tv_url}#{quote_plus(clean_name_label)}"
+
     return {
         "Ticker": tk,
-        "Nama Syarikat": name,
+        "Nama Syarikat": clickable_name_url,
         "Sektor": sector,
         "Stock Health": stock_health_summary,
         "Tier Watchlist": tier_label,
@@ -949,7 +971,7 @@ with tab_watchlist:
         wl_top_n = st.slider(
             "Bilangan Saham Teratas untuk Dianalisis",
             min_value=5,
-            max_value=200,
+            max_value=50,
             value=min(15, max(5, len(filtered))),
             step=5,
             key="wl_top_n_slider",
@@ -1021,7 +1043,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v2|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v3|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         wl_rows = []
@@ -1134,12 +1156,19 @@ with tab_watchlist:
                 styler = styler.map(_color_insider, subset=["Status Fail Form 4 SEC (Jualan Insider)"])
             return styler
 
+        wl_col_config = _build_number_column_config(wl_view)
+        if "Nama Syarikat" in wl_view.columns:
+            wl_col_config["Nama Syarikat"] = st.column_config.LinkColumn(
+                "Nama Syarikat",
+                display_text=r"#(.+)$",
+            )
+
         st.dataframe(
             _style_watchlist_df(wl_view),
             use_container_width=True,
             hide_index=True,
             height=620,
-            column_config=_build_number_column_config(wl_view),
+            column_config=wl_col_config,
         )
 
 with tab2:
