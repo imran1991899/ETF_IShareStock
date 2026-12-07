@@ -64,6 +64,133 @@ def _extract_num_field(obj) -> float | None:
     return _safe_float(obj)
 
 
+def _parse_metric_number(raw_val) -> float | None:
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, (int, float)):
+        return _safe_float(raw_val)
+    s = str(raw_val).strip()
+    if not s or s in ("-", "N/A", "NA", "None", "null"):
+        return None
+    mult = 1.0
+    if s.endswith("%"):
+        s = s[:-1].strip()
+    elif s.upper().endswith("T"):
+        mult = 1e12
+        s = s[:-1].strip()
+    elif s.upper().endswith("B"):
+        mult = 1e9
+        s = s[:-1].strip()
+    elif s.upper().endswith("M"):
+        mult = 1e6
+        s = s[:-1].strip()
+    elif s.upper().endswith("K"):
+        mult = 1e3
+        s = s[:-1].strip()
+    s = s.replace("$", "").replace(",", "").replace("+", "").strip()
+    f_v = _safe_float(s)
+    return (f_v * mult) if f_v is not None else None
+
+
+def _fetch_nasdaq_finviz_fallback(ticker: str) -> dict:
+    tk = ticker.strip().upper()
+    out: dict[str, float | None] = {
+        "price": None,
+        "eps": None,
+        "pe": None,
+        "peg": None,
+        "roe": None,
+        "dte": None,
+        "cr": None,
+        "qr": None,
+    }
+    if not tk:
+        return out
+
+    # 1. Nasdaq quote API fallback
+    try:
+        nq_url = f"https://api.nasdaq.com/api/quote/{quote_plus(tk)}/info?assetclass=stocks"
+        nq_headers = {
+            "User-Agent": OPENINSIDER_HEADERS["User-Agent"],
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://www.nasdaq.com",
+            "Referer": "https://www.nasdaq.com/",
+        }
+        resp = requests.get(nq_url, headers=nq_headers, timeout=12)
+        if resp.status_code == 200:
+            data = ((resp.json() or {}).get("data") or {})
+            primary = data.get("primaryData") or {}
+            key_stats = data.get("keyStats") or {}
+            out["price"] = out["price"] or _parse_metric_number(primary.get("lastSalePrice"))
+            out["pe"] = out["pe"] or _parse_metric_number((key_stats.get("peRatio") or {}).get("value"))
+            out["eps"] = out["eps"] or _parse_metric_number((key_stats.get("annualDividend") or {}).get("value") if False else None)
+            for k_s, v_s in key_stats.items():
+                lbl = f"{k_s} {((v_s or {}).get('label') or '')}".lower()
+                val_num = _parse_metric_number((v_s or {}).get("value"))
+                if val_num is not None:
+                    if "eps" in lbl and out["eps"] is None:
+                        out["eps"] = val_num
+                    elif ("p/e" in lbl or "pe" in lbl) and out["pe"] is None:
+                        out["pe"] = val_num
+                    elif "peg" in lbl and out["peg"] is None:
+                        out["peg"] = val_num
+                    elif "roe" in lbl and out["roe"] is None:
+                        out["roe"] = val_num
+                    elif ("debt" in lbl and "equity" in lbl) and out["dte"] is None:
+                        out["dte"] = val_num
+                    elif "current ratio" in lbl and out["cr"] is None:
+                        out["cr"] = val_num
+                    elif "quick ratio" in lbl and out["qr"] is None:
+                        out["qr"] = val_num
+    except Exception:
+        pass
+
+    # 2. Finviz quote table fallback (covers EPS TTM, P/E, PEG, ROE, Debt/Eq, Current Ratio, Quick Ratio)
+    if out["eps"] is None or out["pe"] is None:
+        try:
+            fv_url = f"https://finviz.com/quote.ashx?t={quote_plus(tk)}&p=d"
+            fv_headers = {
+                "User-Agent": OPENINSIDER_HEADERS["User-Agent"],
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://finviz.com/",
+            }
+            resp = requests.get(fv_url, headers=fv_headers, timeout=12)
+            if resp.status_code == 200 and resp.text and BeautifulSoup is not None:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                pairs: dict[str, str] = {}
+                for row in soup.find_all("tr"):
+                    cells = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)).strip() for td in row.find_all(["td", "th"])]
+                    for i in range(0, len(cells) - 1, 2):
+                        k_cell = cells[i].strip().lower()
+                        v_cell = cells[i + 1].strip()
+                        if k_cell and k_cell not in pairs:
+                            pairs[k_cell] = v_cell
+
+                if out["price"] is None:
+                    out["price"] = _parse_metric_number(pairs.get("price"))
+                if out["eps"] is None:
+                    out["eps"] = _parse_metric_number(pairs.get("eps (ttm)")) or _parse_metric_number(pairs.get("eps next y"))
+                if out["pe"] is None:
+                    out["pe"] = _parse_metric_number(pairs.get("p/e")) or _parse_metric_number(pairs.get("forward p/e"))
+                if out["peg"] is None:
+                    out["peg"] = _parse_metric_number(pairs.get("peg"))
+                if out["roe"] is None:
+                    out["roe"] = _parse_metric_number(pairs.get("roe"))
+                if out["dte"] is None:
+                    dte_raw = _parse_metric_number(pairs.get("debt/eq"))
+                    if dte_raw is not None:
+                        out["dte"] = dte_raw * 100.0 if dte_raw <= 10.0 else dte_raw
+                if out["cr"] is None:
+                    out["cr"] = _parse_metric_number(pairs.get("curr ratio"))
+                if out["qr"] is None:
+                    out["qr"] = _parse_metric_number(pairs.get("quick ratio"))
+        except Exception:
+            pass
+
+    return out
+
+
 def _get_yahoo_crumb_and_cookies() -> tuple[str | None, dict]:
     now = time.time()
     if _YAHOO_CRUMB_CACHE["crumb"] and (now - float(_YAHOO_CRUMB_CACHE["ts"] or 0.0)) < 1800:
@@ -962,6 +1089,19 @@ def fetch_watchlist_row_data(
             if (eps_val is None or eps_val == 0.0) and pe_val is not None and pe_val > 0 and curr_p > 0:
                 eps_val = curr_p / pe_val
 
+            if eps_val is None or eps_val == 0.0:
+                nf_fb = _fetch_nasdaq_finviz_fallback(tk)
+                if nf_fb.get("price") and curr_p <= 0:
+                    curr_p = float(nf_fb["price"])
+                if nf_fb.get("eps") is not None and nf_fb["eps"] != 0.0:
+                    eps_val = float(nf_fb["eps"])
+                if pe_val is None and nf_fb.get("pe") is not None:
+                    pe_val = float(nf_fb["pe"])
+                if peg_val is None and nf_fb.get("peg") is not None:
+                    peg_val = float(nf_fb["peg"])
+                if (eps_val is None or eps_val == 0.0) and pe_val is not None and pe_val > 0 and curr_p > 0:
+                    eps_val = curr_p / pe_val
+
             if pe_val is None and curr_p > 0 and eps_val is not None and eps_val != 0.0:
                 pe_val = curr_p / eps_val
 
@@ -1410,7 +1550,7 @@ with tab_watchlist:
         wl_top_n = st.slider(
             "Bilangan Saham Teratas untuk Dianalisis",
             min_value=5,
-            max_value=50,
+            max_value=100,
             value=min(15, max(5, len(filtered))),
             step=5,
             key="wl_top_n_slider",
@@ -1482,7 +1622,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v11|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v12|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
