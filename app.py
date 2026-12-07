@@ -588,8 +588,10 @@ def fetch_watchlist_row_data(
         except Exception:
             pass
 
+    if not health_checks:
+        health_checks = [False, False, False, False]
     pass_cnt = sum(1 for ok in health_checks if ok)
-    tot_checks = max(len(health_checks), 4)
+    tot_checks = len(health_checks)
     if pass_cnt == tot_checks:
         stock_health_summary = f"✅ SIHAT ({pass_cnt}/{tot_checks})"
     elif pass_cnt >= 2:
@@ -1019,7 +1021,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v2|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         wl_rows = []
@@ -1045,13 +1047,13 @@ with tab_watchlist:
 
     wl_df = st.session_state["watchlist_cache"].get(wl_cache_key, pd.DataFrame())
 
-    if not wl_df.empty:
+    if not wl_df.empty and "Stock Health" in wl_df.columns and "Tier Watchlist" in wl_df.columns:
         f_col1, f_col2, f_col3 = st.columns([2, 2, 2])
         with f_col1:
-            all_tiers = sorted(wl_df["Tier Watchlist"].unique())
+            all_tiers = sorted(wl_df["Tier Watchlist"].dropna().unique())
             sel_tiers = st.multiselect("Tapis Tier Watchlist", all_tiers, default=all_tiers, key="wl_tier_filter")
         with f_col2:
-            all_health = sorted(wl_df["Stock Health"].unique())
+            all_health = sorted(wl_df["Stock Health"].dropna().unique())
             sel_health = st.multiselect("Tapis Stock Health", all_health, default=all_health, key="wl_health_filter")
         with f_col3:
             wl_search_txt = st.text_input("Cari Ticker / Syarikat / Catatan", "", key="wl_search_txt")
