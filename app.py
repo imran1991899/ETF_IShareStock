@@ -3,7 +3,7 @@ import io
 import os
 import re
 import time
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 import pandas as pd
 import plotly.express as px
 import requests
@@ -220,6 +220,80 @@ def _fetch_yahoo_chart_fallback(ticker: str) -> dict:
         if stq.get("price") is not None:
             res["price"] = stq["price"]
     return res
+
+
+def _fetch_chart_series_for_range(ticker: str, yf_obj, range_str: str, interval_str: str, max_points: int = 40) -> list[float]:
+    closes: list[float] = []
+    if yf_obj is not None:
+        try:
+            h_df = yf_obj.history(period=range_str, interval=interval_str)
+            if h_df is not None and not h_df.empty and "Close" in h_df.columns:
+                closes = [float(x) for x in h_df["Close"].dropna().tolist() if _safe_float(x) is not None and float(x) > 0]
+        except Exception:
+            closes = []
+
+    if len(closes) < 2:
+        tk = ticker.strip().upper()
+        for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+            try:
+                url = f"{host}/v8/finance/chart/{quote_plus(tk)}?range={range_str}&interval={interval_str}"
+                resp = requests.get(url, headers=OPENINSIDER_HEADERS, timeout=12)
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                chart_res = (payload.get("chart") or {}).get("result") or []
+                if not chart_res:
+                    continue
+                closes_raw = (((chart_res[0].get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+                closes = [float(x) for x in closes_raw if _safe_float(x) is not None and float(x) > 0]
+                if len(closes) >= 2:
+                    break
+            except Exception:
+                continue
+
+    if len(closes) > max_points:
+        step = len(closes) / float(max_points)
+        sampled = [closes[int(i * step)] for i in range(max_points - 1)] + [closes[-1]]
+        return sampled
+    return closes
+
+
+def _build_sparkline_svg_uri(series: list[float], width: int = 110, height: int = 28) -> str:
+    if not series or len(series) < 2:
+        svg_empty = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">'
+            f'<line x1="6" y1="{height // 2}" x2="{width - 6}" y2="{height // 2}" '
+            f'stroke="#9aa0a6" stroke-width="1.6" stroke-dasharray="3,3" stroke-linecap="round"/>'
+            f"</svg>"
+        )
+        return "data:image/svg+xml;utf8," + quote(svg_empty)
+
+    min_v = min(series)
+    max_v = max(series)
+    span = (max_v - min_v) if max_v != min_v else 1.0
+    pad_x = 4.0
+    pad_y = 4.0
+    usable_w = width - 2 * pad_x
+    usable_h = height - 2 * pad_y
+    n_pts = len(series)
+
+    pts = []
+    for idx, val in enumerate(series):
+        x = pad_x + (idx / float(n_pts - 1)) * usable_w
+        y = pad_y + usable_h - ((val - min_v) / span) * usable_h
+        pts.append(f"{x:.1f},{y:.1f}")
+
+    is_bullish = series[-1] >= series[0]
+    stroke_color = "#16a34a" if is_bullish else "#dc2626"
+    poly_points = " ".join(pts)
+
+    svg_str = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">'
+        f'<polyline fill="none" stroke="{stroke_color}" stroke-width="2.2" '
+        f'stroke-linecap="round" stroke-linejoin="round" points="{poly_points}"/>'
+        f"</svg>"
+    )
+    return "data:image/svg+xml;utf8," + quote(svg_str)
 
 
 def build_openinsider_url(ticker: str, max_results: int = 100) -> str:
@@ -651,6 +725,11 @@ def fetch_watchlist_row_data(
     pe_peg_cell = "❌: N/A"
     liquidity_cell = "❌: N/A"
     de_cell = "❌: N/A"
+    daily_svg = _build_sparkline_svg_uri([])
+    week_svg = _build_sparkline_svg_uri([])
+    month_svg = _build_sparkline_svg_uri([])
+    year_svg = _build_sparkline_svg_uri([])
+    five_y_svg = _build_sparkline_svg_uri([])
     health_checks: list[bool] = []
     tv_url = _build_tradingview_url(tk)
 
@@ -718,6 +797,19 @@ def fetch_watchlist_row_data(
             chart_fb = _fetch_yahoo_chart_fallback(tk)
             ex_raw = str(info.get("exchange") or info.get("fullExchangeName") or fast.get("exchange") or chart_fb.get("exchange") or "")
             tv_url = _build_tradingview_url(tk, ex_raw)
+
+            # Market Price Pattern Sparklines (daily, week, month, year, 5y)
+            daily_pts = _fetch_chart_series_for_range(tk, t_obj, "1d", "15m", max_points=32)
+            week_pts = _fetch_chart_series_for_range(tk, t_obj, "5d", "1h", max_points=35)
+            month_pts = _fetch_chart_series_for_range(tk, t_obj, "1mo", "1d", max_points=30)
+            year_pts = _fetch_chart_series_for_range(tk, t_obj, "1y", "1d", max_points=45)
+            five_y_pts = _fetch_chart_series_for_range(tk, t_obj, "5y", "1wk", max_points=50)
+
+            daily_svg = _build_sparkline_svg_uri(daily_pts)
+            week_svg = _build_sparkline_svg_uri(week_pts)
+            month_svg = _build_sparkline_svg_uri(month_pts)
+            year_svg = _build_sparkline_svg_uri(year_pts)
+            five_y_svg = _build_sparkline_svg_uri(five_y_pts)
 
             # Top Institutional / Major Holder
             try:
@@ -989,6 +1081,11 @@ def fetch_watchlist_row_data(
         "Return on Equity (ROE)": roe_cell,
         "Price-to-Earnings (P/E) & PEG": pe_peg_cell,
         "Liquidity Ratios": liquidity_cell,
+        "daily": daily_svg,
+        "week": week_svg,
+        "month": month_svg,
+        "year": year_svg,
+        "5y": five_y_svg,
         "Pemegang Saham Terbesar (% Pegangan)": top_holder_txt,
         "Status Fail Form 4 SEC (Jualan Insider)": insider_status,
         "Saiz Pasaran": mcap_str,
@@ -1385,7 +1482,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v10|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v11|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
@@ -1507,6 +1604,12 @@ with tab_watchlist:
                 "Nama Syarikat",
                 display_text=r"#(.+)$",
             )
+        for spark_col in ["daily", "week", "month", "year", "5y"]:
+            if spark_col in wl_view.columns:
+                wl_col_config[spark_col] = st.column_config.ImageColumn(
+                    spark_col,
+                    width="small",
+                )
 
         st.dataframe(
             _style_watchlist_df(wl_view),
