@@ -409,6 +409,12 @@ def fetch_watchlist_row_data(
     net_debt_ebitda = 0.0
     tier_score = 0
 
+    roe_cell = "❌: N/A"
+    pe_peg_cell = "❌: N/A"
+    liquidity_cell = "❌: N/A"
+    de_cell = "❌: N/A"
+    health_checks: list[bool] = []
+
     if yf is not None and tk:
         try:
             t_obj = yf.Ticker(tk)
@@ -450,8 +456,6 @@ def fetch_watchlist_row_data(
             curr_p = float(info.get("currentPrice") or info.get("regularMarketPrice") or etf_price or 0.0)
             ma50 = float(info.get("fiftyDayAverage") or 0.0)
             ma200 = float(info.get("twoHundredDayAverage") or 0.0)
-            low52 = float(info.get("fiftyTwoWeekLow") or 0.0)
-            high52 = float(info.get("fiftyTwoWeekHigh") or 0.0)
 
             if curr_p > 0:
                 if ma50 > 0 and ma200 > 0:
@@ -501,7 +505,54 @@ def fetch_watchlist_row_data(
 
             debt_str = _fmt_short_money(tot_debt)
             cash_str = _fmt_short_money(tot_cash)
-            de_ratio_str = f"{dte_pct / 100.0:.2f}x" if dte_pct else "0.00x"
+            de_ratio_val = (dte_pct / 100.0) if dte_pct else 0.0
+            de_ratio_str = f"{de_ratio_val:.2f}x" if dte_pct else "0.00x"
+            de_ok = (dte_pct == 0.0 and tot_debt == 0.0) or (0 < dte_pct <= 150.0)
+            de_cell = f"{'✅' if de_ok else '❌'}: {de_ratio_str}"
+            health_checks.append(de_ok)
+
+            # Return on Equity (ROE)
+            roe_raw = info.get("returnOnEquity")
+            if roe_raw is not None and pd.notna(roe_raw):
+                roe_pct = float(roe_raw) * 100.0 if abs(float(roe_raw)) <= 2.5 else float(roe_raw)
+                roe_ok = roe_pct >= 12.0
+                roe_cell = f"{'✅' if roe_ok else '❌'}: {roe_pct:.2f}%"
+                health_checks.append(roe_ok)
+            else:
+                roe_cell = "❌: N/A"
+                health_checks.append(False)
+
+            # Price-to-Earnings (P/E) & PEG
+            pe_raw = info.get("trailingPE") or info.get("forwardPE")
+            peg_raw = info.get("pegRatio") or info.get("trailingPegRatio")
+            pe_val = float(pe_raw) if pe_raw is not None and pd.notna(pe_raw) else None
+            peg_val = float(peg_raw) if peg_raw is not None and pd.notna(peg_raw) else None
+
+            if pe_val is not None or peg_val is not None:
+                pe_txt = f"P/E {pe_val:.2f}" if pe_val is not None else "P/E N/A"
+                peg_txt = f"PEG {peg_val:.2f}" if peg_val is not None else "PEG N/A"
+                pe_ok = (pe_val is not None and 0 < pe_val <= 35.0) and (peg_val is None or 0 < peg_val <= 2.0)
+                pe_peg_cell = f"{'✅' if pe_ok else '❌'}: {pe_txt} | {peg_txt}"
+                health_checks.append(pe_ok)
+            else:
+                pe_peg_cell = "❌: N/A"
+                health_checks.append(False)
+
+            # Liquidity Ratios (Current Ratio & Quick Ratio)
+            curr_ratio = info.get("currentRatio")
+            quick_ratio = info.get("quickRatio")
+            cr_val = float(curr_ratio) if curr_ratio is not None and pd.notna(curr_ratio) else None
+            qr_val = float(quick_ratio) if quick_ratio is not None and pd.notna(quick_ratio) else None
+
+            if cr_val is not None or qr_val is not None:
+                cr_txt = f"CR {cr_val:.2f}" if cr_val is not None else "CR N/A"
+                qr_txt = f"QR {qr_val:.2f}" if qr_val is not None else "QR N/A"
+                liq_ok = (cr_val is not None and cr_val >= 1.2) or (qr_val is not None and qr_val >= 1.0)
+                liquidity_cell = f"{'✅' if liq_ok else '❌'}: {cr_txt} | {qr_txt}"
+                health_checks.append(liq_ok)
+            else:
+                liquidity_cell = "❌: N/A"
+                health_checks.append(False)
 
             ev = float(info.get("enterpriseValue") or 0.0)
             ebitda = float(info.get("ebitda") or 0.0)
@@ -537,6 +588,15 @@ def fetch_watchlist_row_data(
         except Exception:
             pass
 
+    pass_cnt = sum(1 for ok in health_checks if ok)
+    tot_checks = max(len(health_checks), 4)
+    if pass_cnt == tot_checks:
+        stock_health_summary = f"✅ SIHAT ({pass_cnt}/{tot_checks})"
+    elif pass_cnt >= 2:
+        stock_health_summary = f"⚠️ SEDERHANA ({pass_cnt}/{tot_checks})"
+    else:
+        stock_health_summary = f"❌ LEMAH ({pass_cnt}/{tot_checks})"
+
     if tier_score >= 4 and "SIHAT" in health_status and "Bullish" in tech_forecast:
         tier_label = "Tier 1A (Premium / Buy)"
         action_note = "Hold / Accumulate"
@@ -557,7 +617,12 @@ def fetch_watchlist_row_data(
         "Ticker": tk,
         "Nama Syarikat": name,
         "Sektor": sector,
+        "Stock Health": stock_health_summary,
         "Tier Watchlist": tier_label,
+        "Debt / Equity": de_cell,
+        "Return on Equity (ROE)": roe_cell,
+        "Price-to-Earnings (P/E) & PEG": pe_peg_cell,
+        "Liquidity Ratios": liquidity_cell,
         "Pemegang Saham Terbesar (% Pegangan)": top_holder_txt,
         "Status Fail Form 4 SEC (Jualan Insider)": insider_status,
         "Saiz Pasaran": mcap_str,
@@ -872,8 +937,9 @@ with tab1:
 with tab_watchlist:
     st.subheader(f"🎯 Watchlist Cadangan Beli & Analisis Fundamental / Teknikal ({selected_date})")
     st.caption(
-        "Menilai pegangan saham mengikut Tier Watchlist, Pemegang Saham Terbesar, Fail Form 4 SEC (OpenInsider), "
-        "Saiz Pasaran, Status Split, Zon Harga Beli (Entry), Hutang/Tunai, dan Nisbah EV/EBIT serta Net Debt/EBITDAX."
+        "Menilai pegangan saham mengikut Stock Health, Tier Watchlist, Debt/Equity, ROE, P/E & PEG, Liquidity Ratios, "
+        "Pemegang Saham Terbesar, Fail Form 4 SEC (OpenInsider), Saiz Pasaran, Status Split, Zon Harga Beli (Entry), "
+        "Hutang/Tunai, dan Nisbah EV/EBIT serta Net Debt/EBITDAX."
     )
 
     wl_ctrl1, wl_ctrl2, wl_ctrl3 = st.columns([2, 2, 1])
@@ -985,13 +1051,13 @@ with tab_watchlist:
             all_tiers = sorted(wl_df["Tier Watchlist"].unique())
             sel_tiers = st.multiselect("Tapis Tier Watchlist", all_tiers, default=all_tiers, key="wl_tier_filter")
         with f_col2:
-            all_health = sorted(wl_df["Status & Kesihatan"].unique())
-            sel_health = st.multiselect("Tapis Status & Kesihatan", all_health, default=all_health, key="wl_health_filter")
+            all_health = sorted(wl_df["Stock Health"].unique())
+            sel_health = st.multiselect("Tapis Stock Health", all_health, default=all_health, key="wl_health_filter")
         with f_col3:
             wl_search_txt = st.text_input("Cari Ticker / Syarikat / Catatan", "", key="wl_search_txt")
 
         wl_view = wl_df[
-            wl_df["Tier Watchlist"].isin(sel_tiers) & wl_df["Status & Kesihatan"].isin(sel_health)
+            wl_df["Tier Watchlist"].isin(sel_tiers) & wl_df["Stock Health"].isin(sel_health)
         ].copy()
 
         if wl_search_txt.strip():
@@ -1005,8 +1071,8 @@ with tab_watchlist:
         w_m1, w_m2, w_m3, w_m4 = st.columns(4)
         w_m1.metric("Tier 1A / 1B (Calon Utama)", f"{int(wl_df['Tier Watchlist'].str.contains('Tier 1', na=False).sum())}")
         w_m2.metric("Tier 2 (Sederhana)", f"{int(wl_df['Tier Watchlist'].str.contains('Tier 2', na=False).sum())}")
-        w_m3.metric("✅ Status Sihat", f"{int(wl_df['Status & Kesihatan'].str.contains('SIHAT', na=False).sum())}")
-        w_m4.metric("❌ Pangkah / Berisiko", f"{int(wl_df['Tier Watchlist'].str.contains('PANGKAH|Tier 3', na=False).sum())}")
+        w_m3.metric("✅ Stock Health Sihat", f"{int(wl_df['Stock Health'].str.contains('SIHAT', na=False).sum())}")
+        w_m4.metric("❌ Pangkah / Lemah", f"{int(wl_df['Tier Watchlist'].str.contains('PANGKAH|Tier 3', na=False).sum())}")
 
         def _style_watchlist_df(df_to_style: pd.DataFrame):
             def _color_tier(val: str) -> str:
@@ -1025,10 +1091,18 @@ with tab_watchlist:
                 s = str(val)
                 if "SIHAT" in s:
                     return "background-color: #d9ead3; color: #274e13; font-weight: bold;"
-                if "BERISIKO" in s:
+                if "SEDERHANA" in s or "BERISIKO" in s:
                     return "background-color: #fff2cc; color: #7f6000; font-weight: bold;"
-                if "BAHAYA" in s:
+                if "LEMAH" in s or "BAHAYA" in s:
                     return "background-color: #f4cccc; color: #990000; font-weight: bold;"
+                return ""
+
+            def _color_pass_fail(val: str) -> str:
+                s = str(val).strip()
+                if s.startswith("✅"):
+                    return "color: #274e13; font-weight: bold;"
+                if s.startswith("❌"):
+                    return "color: #990000; font-weight: bold;"
                 return ""
 
             def _color_insider(val: str) -> str:
@@ -1040,8 +1114,18 @@ with tab_watchlist:
                 return ""
 
             styler = df_to_style.style
+            if "Stock Health" in df_to_style.columns:
+                styler = styler.map(_color_health, subset=["Stock Health"])
             if "Tier Watchlist" in df_to_style.columns:
                 styler = styler.map(_color_tier, subset=["Tier Watchlist"])
+            for pf_col in [
+                "Debt / Equity",
+                "Return on Equity (ROE)",
+                "Price-to-Earnings (P/E) & PEG",
+                "Liquidity Ratios",
+            ]:
+                if pf_col in df_to_style.columns:
+                    styler = styler.map(_color_pass_fail, subset=[pf_col])
             if "Status & Kesihatan" in df_to_style.columns:
                 styler = styler.map(_color_health, subset=["Status & Kesihatan"])
             if "Status Fail Form 4 SEC (Jualan Insider)" in df_to_style.columns:
