@@ -51,6 +51,19 @@ OPENINSIDER_HEADERS = {
 _YAHOO_CRUMB_CACHE: dict[str, object] = {"crumb": None, "cookie": None, "ts": 0.0}
 
 
+def _extract_num_field(obj) -> float | None:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        for k in ("raw", "fmt", "value"):
+            if k in obj and obj[k] is not None:
+                v = _safe_float(obj[k])
+                if v is not None:
+                    return v
+        return None
+    return _safe_float(obj)
+
+
 def _get_yahoo_crumb_and_cookies() -> tuple[str | None, dict]:
     now = time.time()
     if _YAHOO_CRUMB_CACHE["crumb"] and (now - float(_YAHOO_CRUMB_CACHE["ts"] or 0.0)) < 1800:
@@ -88,20 +101,85 @@ def _fetch_yahoo_quote_fallback(ticker: str) -> dict:
         "Accept": "application/json,text/plain,*/*",
         "Accept-Language": "en-US,en;q=0.9",
     }
+    merged: dict = {}
+
     for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
         try:
             url = f"{host}/v7/finance/quote?symbols={quote_plus(tk)}"
             if crumb:
                 url += f"&crumb={quote_plus(crumb)}"
             resp = requests.get(url, headers=headers, cookies=cookies, timeout=15)
-            if resp.status_code != 200:
-                continue
-            data = resp.json()
-            results = (((data or {}).get("quoteResponse") or {}).get("result")) or []
-            if results and isinstance(results[0], dict):
-                return results[0]
+            if resp.status_code == 200:
+                data = resp.json()
+                results = (((data or {}).get("quoteResponse") or {}).get("result")) or []
+                if results and isinstance(results[0], dict):
+                    merged.update(results[0])
+                    break
         except Exception:
             continue
+
+    for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            qs_url = (
+                f"{host}/v10/finance/quoteSummary/{quote_plus(tk)}"
+                f"?modules=defaultKeyStatistics,financialData,summaryDetail,price"
+            )
+            if crumb:
+                qs_url += f"&crumb={quote_plus(crumb)}"
+            resp = requests.get(qs_url, headers=headers, cookies=cookies, timeout=15)
+            if resp.status_code == 200:
+                q_res = (((resp.json() or {}).get("quoteSummary") or {}).get("result")) or []
+                if q_res and isinstance(q_res[0], dict):
+                    mod0 = q_res[0]
+                    ks = mod0.get("defaultKeyStatistics") or {}
+                    fd = mod0.get("financialData") or {}
+                    sd = mod0.get("summaryDetail") or {}
+                    pr = mod0.get("price") or {}
+                    merged.setdefault("trailingPE", _extract_num_field(sd.get("trailingPE")))
+                    merged.setdefault("forwardPE", _extract_num_field(sd.get("forwardPE")) or _extract_num_field(ks.get("forwardPE")))
+                    merged.setdefault("epsTrailingTwelveMonths", _extract_num_field(ks.get("trailingEps")))
+                    merged.setdefault("epsForward", _extract_num_field(ks.get("forwardEps")))
+                    merged.setdefault("pegRatio", _extract_num_field(ks.get("pegRatio")))
+                    merged.setdefault("returnOnEquity", _extract_num_field(fd.get("returnOnEquity")))
+                    merged.setdefault("debtToEquity", _extract_num_field(fd.get("debtToEquity")))
+                    merged.setdefault("currentRatio", _extract_num_field(fd.get("currentRatio")))
+                    merged.setdefault("quickRatio", _extract_num_field(fd.get("quickRatio")))
+                    merged.setdefault("totalDebt", _extract_num_field(fd.get("totalDebt")))
+                    merged.setdefault("totalCash", _extract_num_field(fd.get("totalCash")))
+                    merged.setdefault("operatingCashflow", _extract_num_field(fd.get("operatingCashflow")))
+                    merged.setdefault("freeCashflow", _extract_num_field(fd.get("freeCashflow")))
+                    merged.setdefault("ebitda", _extract_num_field(fd.get("ebitda")))
+                    merged.setdefault("revenueGrowth", _extract_num_field(fd.get("revenueGrowth")))
+                    merged.setdefault("earningsGrowth", _extract_num_field(fd.get("earningsGrowth")))
+                    merged.setdefault("enterpriseValue", _extract_num_field(ks.get("enterpriseValue")))
+                    merged.setdefault("marketCap", _extract_num_field(pr.get("marketCap")) or _extract_num_field(sd.get("marketCap")))
+                    merged.setdefault("regularMarketPrice", _extract_num_field(pr.get("regularMarketPrice")) or _extract_num_field(fd.get("currentPrice")))
+                    merged.setdefault("fiftyDayAverage", _extract_num_field(sd.get("fiftyDayAverage")))
+                    merged.setdefault("twoHundredDayAverage", _extract_num_field(sd.get("twoHundredDayAverage")))
+                    merged.setdefault("exchange", pr.get("exchangeName") or pr.get("exchange"))
+                    break
+        except Exception:
+            continue
+
+    return merged
+
+
+def _fetch_stooq_quote_fallback(ticker: str) -> dict:
+    tk = ticker.strip().upper()
+    if not tk:
+        return {}
+    stooq_sym = f"{tk.lower()}.us" if "." not in tk else tk.lower()
+    try:
+        url = f"https://stooq.com/q/l/?s={quote_plus(stooq_sym)}&f=sd2t2ohlcvn&h&e=csv"
+        resp = requests.get(url, headers={"User-Agent": OPENINSIDER_HEADERS["User-Agent"]}, timeout=12)
+        if resp.status_code == 200 and resp.text:
+            df_s = pd.read_csv(io.StringIO(resp.text))
+            if not df_s.empty and "Close" in df_s.columns:
+                c_val = _safe_float(df_s.iloc[0].get("Close"))
+                if c_val and c_val > 0:
+                    return {"price": c_val}
+    except Exception:
+        pass
     return {}
 
 
@@ -137,6 +215,10 @@ def _fetch_yahoo_chart_fallback(ticker: str) -> dict:
                 return res
         except Exception:
             continue
+    if res["price"] is None:
+        stq = _fetch_stooq_quote_fallback(tk)
+        if stq.get("price") is not None:
+            res["price"] = stq["price"]
     return res
 
 
@@ -413,6 +495,17 @@ def fetch_cashflow_debt_metrics(ticker: str) -> dict:
         except Exception:
             info = {}
 
+        if not info:
+            q_fb = _fetch_yahoo_quote_fallback(tk)
+            if q_fb:
+                info = {
+                    "operatingCashflow": q_fb.get("operatingCashflow"),
+                    "freeCashflow": q_fb.get("freeCashflow"),
+                    "totalDebt": q_fb.get("totalDebt"),
+                    "totalCash": q_fb.get("totalCash"),
+                    "debtToEquity": q_fb.get("debtToEquity"),
+                }
+
         cf = None
         bs = None
         try:
@@ -576,20 +669,35 @@ def fetch_watchlist_row_data(
             except Exception:
                 fast = {}
 
-            q_fb = _fetch_yahoo_quote_fallback(tk) if not info else {}
-            if q_fb and not info:
-                info = {
-                    "trailingPE": q_fb.get("trailingPE"),
-                    "forwardPE": q_fb.get("forwardPE"),
-                    "trailingEps": q_fb.get("epsTrailingTwelveMonths"),
-                    "forwardEps": q_fb.get("epsForward"),
-                    "pegRatio": q_fb.get("pegRatio"),
-                    "marketCap": q_fb.get("marketCap"),
-                    "regularMarketPrice": q_fb.get("regularMarketPrice"),
-                    "fiftyDayAverage": q_fb.get("fiftyDayAverage"),
-                    "twoHundredDayAverage": q_fb.get("twoHundredDayAverage"),
+            q_fb = _fetch_yahoo_quote_fallback(tk) if (not info or _safe_float(info.get("trailingEps")) is None) else {}
+            if q_fb:
+                fb_map = {
+                    "trailingPE": _safe_float(q_fb.get("trailingPE")),
+                    "forwardPE": _safe_float(q_fb.get("forwardPE")),
+                    "trailingEps": _safe_float(q_fb.get("epsTrailingTwelveMonths")),
+                    "forwardEps": _safe_float(q_fb.get("epsForward")),
+                    "pegRatio": _safe_float(q_fb.get("pegRatio")),
+                    "returnOnEquity": _safe_float(q_fb.get("returnOnEquity")),
+                    "debtToEquity": _safe_float(q_fb.get("debtToEquity")),
+                    "currentRatio": _safe_float(q_fb.get("currentRatio")),
+                    "quickRatio": _safe_float(q_fb.get("quickRatio")),
+                    "totalDebt": _safe_float(q_fb.get("totalDebt")),
+                    "totalCash": _safe_float(q_fb.get("totalCash")),
+                    "ebitda": _safe_float(q_fb.get("ebitda")),
+                    "revenueGrowth": _safe_float(q_fb.get("revenueGrowth")),
+                    "earningsGrowth": _safe_float(q_fb.get("earningsGrowth")),
+                    "enterpriseValue": _safe_float(q_fb.get("enterpriseValue")),
+                    "marketCap": _safe_float(q_fb.get("marketCap")),
+                    "regularMarketPrice": _safe_float(q_fb.get("regularMarketPrice")),
+                    "fiftyDayAverage": _safe_float(q_fb.get("fiftyDayAverage")),
+                    "twoHundredDayAverage": _safe_float(q_fb.get("twoHundredDayAverage")),
                     "exchange": q_fb.get("fullExchangeName") or q_fb.get("exchange"),
                 }
+                for k_f, v_f in fb_map.items():
+                    if v_f is not None and _safe_float(info.get(k_f)) is None:
+                        info[k_f] = v_f
+                    elif k_f == "exchange" and v_f and not info.get("exchange"):
+                        info["exchange"] = v_f
 
             bs = None
             inc = None
@@ -758,6 +866,9 @@ def fetch_watchlist_row_data(
                             sh_stmt = _extract_stmt_value(inc, ["Diluted Average Shares", "Basic Average Shares"])
                             if sh_stmt and sh_stmt != 0.0:
                                 eps_val = net_inc_stmt / sh_stmt
+
+            if (eps_val is None or eps_val == 0.0) and pe_val is not None and pe_val > 0 and curr_p > 0:
+                eps_val = curr_p / pe_val
 
             if pe_val is None and curr_p > 0 and eps_val is not None and eps_val != 0.0:
                 pe_val = curr_p / eps_val
@@ -1274,7 +1385,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v9|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v10|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
