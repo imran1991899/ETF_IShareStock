@@ -596,10 +596,10 @@ def fetch_watchlist_row_data(
 
             # Return on Equity (ROE) — with statement fallback
             roe_raw = _safe_float(info.get("returnOnEquity"))
+            net_inc_stmt = _extract_stmt_value(inc, ["Net Income", "Net Income Common Stockholders"])
             if roe_raw is not None:
                 roe_pct = float(roe_raw) * 100.0 if abs(float(roe_raw)) <= 2.5 else float(roe_raw)
             else:
-                net_inc_stmt = _extract_stmt_value(inc, ["Net Income", "Net Income Common Stockholders"])
                 eq_stmt = _extract_stmt_value(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"])
                 roe_pct = (net_inc_stmt / eq_stmt * 100.0) if (net_inc_stmt != 0.0 and eq_stmt and eq_stmt != 0.0) else None
 
@@ -611,12 +611,31 @@ def fetch_watchlist_row_data(
                 roe_cell = "❌: N/A"
                 health_checks.append(False)
 
-            # Price-to-Earnings (P/E) & PEG — with EPS fallback
+            # Price-to-Earnings (P/E) & PEG — with income statement EPS & growth fallback
             pe_val = _safe_float(info.get("trailingPE")) or _safe_float(info.get("forwardPE"))
             peg_val = _safe_float(info.get("pegRatio")) or _safe_float(info.get("trailingPegRatio"))
-            eps_val = _safe_float(info.get("trailingEps"))
-            if pe_val is None and curr_p > 0 and eps_val and eps_val > 0:
+            eps_val = _safe_float(info.get("trailingEps")) or _safe_float(info.get("forwardEps"))
+
+            if eps_val is None or eps_val == 0.0:
+                stmt_eps = _extract_stmt_value(inc, ["Diluted EPS", "Basic EPS"])
+                if stmt_eps != 0.0:
+                    eps_val = stmt_eps
+                elif net_inc_stmt != 0.0:
+                    sh_stmt = _extract_stmt_value(inc, ["Diluted Average Shares", "Basic Average Shares"])
+                    if sh_stmt and sh_stmt != 0.0:
+                        eps_val = net_inc_stmt / sh_stmt
+
+            if pe_val is None and curr_p > 0 and eps_val is not None and eps_val != 0.0:
                 pe_val = curr_p / eps_val
+
+            rev_growth = _safe_float(info.get("revenueGrowth"))
+            earn_growth = _safe_float(info.get("earningsGrowth"))
+            if peg_val is None and pe_val is not None and pe_val > 0:
+                g_src = earn_growth if (earn_growth is not None and earn_growth > 0.01) else rev_growth
+                if g_src is not None and g_src > 0.01:
+                    g_pct = g_src * 100.0 if abs(g_src) <= 2.5 else g_src
+                    if g_pct > 0:
+                        peg_val = pe_val / g_pct
 
             if pe_val is not None or peg_val is not None:
                 pe_txt = f"P/E {pe_val:.2f}" if pe_val is not None else "P/E N/A"
@@ -658,7 +677,6 @@ def fetch_watchlist_row_data(
             if ebitda > 0:
                 net_debt_ebitda = round(net_debt / ebitda, 1)
 
-            rev_growth = _safe_float(info.get("revenueGrowth"))
             rev_txt = f"Rev {rev_growth * 100:+.1f}% YoY" if rev_growth is not None else "Laporan Kewangan"
             eps_txt = f" | EPS {eps_val:.2f}" if eps_val is not None else ""
             official_fig = f"Terkini ({rev_txt}{eps_txt})"
@@ -1047,7 +1065,7 @@ with tab_watchlist:
         wl_top_n = st.slider(
             "Bilangan Saham Teratas untuk Dianalisis",
             min_value=5,
-            max_value=50,
+            max_value=100,
             value=min(15, max(5, len(filtered))),
             step=5,
             key="wl_top_n_slider",
@@ -1119,7 +1137,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v4|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v5|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
