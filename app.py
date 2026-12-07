@@ -94,7 +94,7 @@ def _parse_metric_number(raw_val) -> float | None:
 
 def _fetch_nasdaq_finviz_fallback(ticker: str) -> dict:
     tk = ticker.strip().upper()
-    out: dict[str, float | None] = {
+    out: dict[str, object] = {
         "price": None,
         "eps": None,
         "pe": None,
@@ -103,6 +103,16 @@ def _fetch_nasdaq_finviz_fallback(ticker: str) -> dict:
         "dte": None,
         "cr": None,
         "qr": None,
+        "market_cap": None,
+        "ev": None,
+        "ebitda": None,
+        "ebit": None,
+        "total_debt": None,
+        "total_cash": None,
+        "sma20": None,
+        "sma50": None,
+        "sma200": None,
+        "insider_trans": None,
     }
     if not tk:
         return out
@@ -123,7 +133,6 @@ def _fetch_nasdaq_finviz_fallback(ticker: str) -> dict:
             key_stats = data.get("keyStats") or {}
             out["price"] = out["price"] or _parse_metric_number(primary.get("lastSalePrice"))
             out["pe"] = out["pe"] or _parse_metric_number((key_stats.get("peRatio") or {}).get("value"))
-            out["eps"] = out["eps"] or _parse_metric_number((key_stats.get("annualDividend") or {}).get("value") if False else None)
             for k_s, v_s in key_stats.items():
                 lbl = f"{k_s} {((v_s or {}).get('label') or '')}".lower()
                 val_num = _parse_metric_number((v_s or {}).get("value"))
@@ -145,48 +154,75 @@ def _fetch_nasdaq_finviz_fallback(ticker: str) -> dict:
     except Exception:
         pass
 
-    # 2. Finviz quote table fallback (covers EPS TTM, P/E, PEG, ROE, Debt/Eq, Current Ratio, Quick Ratio)
-    if out["eps"] is None or out["pe"] is None:
-        try:
-            fv_url = f"https://finviz.com/quote.ashx?t={quote_plus(tk)}&p=d"
-            fv_headers = {
-                "User-Agent": OPENINSIDER_HEADERS["User-Agent"],
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Referer": "https://finviz.com/",
-            }
-            resp = requests.get(fv_url, headers=fv_headers, timeout=12)
-            if resp.status_code == 200 and resp.text and BeautifulSoup is not None:
-                soup = BeautifulSoup(resp.text, "html.parser")
-                pairs: dict[str, str] = {}
-                for row in soup.find_all("tr"):
-                    cells = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)).strip() for td in row.find_all(["td", "th"])]
-                    for i in range(0, len(cells) - 1, 2):
-                        k_cell = cells[i].strip().lower()
-                        v_cell = cells[i + 1].strip()
-                        if k_cell and k_cell not in pairs:
-                            pairs[k_cell] = v_cell
+    # 2. Finviz quote table fallback (fundamentals, valuation, technical MAs, insider trans)
+    try:
+        fv_url = f"https://finviz.com/quote.ashx?t={quote_plus(tk)}&p=d"
+        fv_headers = {
+            "User-Agent": OPENINSIDER_HEADERS["User-Agent"],
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": "https://finviz.com/",
+        }
+        resp = requests.get(fv_url, headers=fv_headers, timeout=12)
+        if resp.status_code == 200 and resp.text and BeautifulSoup is not None:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            pairs: dict[str, str] = {}
+            for row in soup.find_all("tr"):
+                cells = [re.sub(r"\s+", " ", td.get_text(" ", strip=True)).strip() for td in row.find_all(["td", "th"])]
+                for i in range(0, len(cells) - 1, 2):
+                    k_cell = cells[i].strip().lower()
+                    v_cell = cells[i + 1].strip()
+                    if k_cell and k_cell not in pairs:
+                        pairs[k_cell] = v_cell
 
-                if out["price"] is None:
-                    out["price"] = _parse_metric_number(pairs.get("price"))
-                if out["eps"] is None:
-                    out["eps"] = _parse_metric_number(pairs.get("eps (ttm)")) or _parse_metric_number(pairs.get("eps next y"))
-                if out["pe"] is None:
-                    out["pe"] = _parse_metric_number(pairs.get("p/e")) or _parse_metric_number(pairs.get("forward p/e"))
-                if out["peg"] is None:
-                    out["peg"] = _parse_metric_number(pairs.get("peg"))
-                if out["roe"] is None:
-                    out["roe"] = _parse_metric_number(pairs.get("roe"))
-                if out["dte"] is None:
-                    dte_raw = _parse_metric_number(pairs.get("debt/eq"))
-                    if dte_raw is not None:
-                        out["dte"] = dte_raw * 100.0 if dte_raw <= 10.0 else dte_raw
-                if out["cr"] is None:
-                    out["cr"] = _parse_metric_number(pairs.get("curr ratio"))
-                if out["qr"] is None:
-                    out["qr"] = _parse_metric_number(pairs.get("quick ratio"))
-        except Exception:
-            pass
+            if out["price"] is None:
+                out["price"] = _parse_metric_number(pairs.get("price"))
+            if out["eps"] is None:
+                out["eps"] = _parse_metric_number(pairs.get("eps (ttm)")) or _parse_metric_number(pairs.get("eps next y"))
+            if out["pe"] is None:
+                out["pe"] = _parse_metric_number(pairs.get("p/e")) or _parse_metric_number(pairs.get("forward p/e"))
+            if out["peg"] is None:
+                out["peg"] = _parse_metric_number(pairs.get("peg"))
+            if out["roe"] is None:
+                out["roe"] = _parse_metric_number(pairs.get("roe"))
+            if out["dte"] is None:
+                dte_raw = _parse_metric_number(pairs.get("debt/eq"))
+                if dte_raw is not None:
+                    out["dte"] = dte_raw * 100.0 if dte_raw <= 10.0 else dte_raw
+            if out["cr"] is None:
+                out["cr"] = _parse_metric_number(pairs.get("curr ratio"))
+            if out["qr"] is None:
+                out["qr"] = _parse_metric_number(pairs.get("quick ratio"))
+
+            out["market_cap"] = _parse_metric_number(pairs.get("market cap"))
+            out["ev"] = _parse_metric_number(pairs.get("ev"))
+            out["ebitda"] = _parse_metric_number(pairs.get("ebitda"))
+            out["sma20"] = _parse_metric_number(pairs.get("sma20"))
+            out["sma50"] = _parse_metric_number(pairs.get("sma50"))
+            out["sma200"] = _parse_metric_number(pairs.get("sma200"))
+            out["insider_trans"] = pairs.get("insider trans")
+
+            # Derive EBIT from operating margin & sales or EBITDA if available
+            sales_val = _parse_metric_number(pairs.get("sales"))
+            op_margin = _parse_metric_number(pairs.get("oper. margin"))
+            if sales_val is not None and op_margin is not None:
+                out["ebit"] = sales_val * (op_margin / 100.0)
+            elif out["ebitda"] is not None:
+                out["ebit"] = out["ebitda"]
+
+            # Derive debt & cash from EV, Market Cap, and Debt/Eq if needed
+            dte_ratio_fv = _parse_metric_number(pairs.get("debt/eq"))
+            mcap_fv = out["market_cap"]
+            if mcap_fv is not None and dte_ratio_fv is not None and dte_ratio_fv >= 0:
+                est_equity = mcap_fv / (1.0 + dte_ratio_fv) if dte_ratio_fv > 0 else mcap_fv
+                out["total_debt"] = est_equity * dte_ratio_fv
+            if out["ev"] is not None and mcap_fv is not None and out["total_debt"] is not None:
+                # EV ≈ MarketCap + TotalDebt - Cash => Cash ≈ MarketCap + TotalDebt - EV
+                est_cash = mcap_fv + out["total_debt"] - out["ev"]
+                if est_cash >= 0:
+                    out["total_cash"] = est_cash
+    except Exception:
+        pass
 
     return out
 
@@ -739,6 +775,13 @@ def fetch_cashflow_debt_metrics(ticker: str) -> dict:
                 ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments", "Cash Financial"],
             )
 
+        if total_debt == 0.0 or total_cash == 0.0:
+            nf_cf = _fetch_nasdaq_finviz_fallback(tk)
+            if total_debt == 0.0 and _safe_float(nf_cf.get("total_debt")) is not None:
+                total_debt = float(nf_cf["total_debt"])
+            if total_cash == 0.0 and _safe_float(nf_cf.get("total_cash")) is not None:
+                total_cash = float(nf_cf["total_cash"])
+
         net_debt = total_debt - total_cash
 
         dte_raw = _safe_float(info.get("debtToEquity"))
@@ -806,7 +849,9 @@ def fetch_watchlist_row_data(
     # Small pacing pause to avoid Yahoo Finance burst throttling
     time.sleep(0.25)
 
-    # 1. OpenInsider status
+    nf_fb = _fetch_nasdaq_finviz_fallback(tk)
+
+    # 1. OpenInsider status (with Finviz Insider Trans cross-check when OpenInsider has no record)
     oi_df = fetch_openinsider_ticker(tk, use_chromium_fallback=use_chromium_fallback, max_results=50)
     insider_status = "⚠️ TIADA REKOD"
     top_holder_txt = f"ISWD Weight ({etf_weight:.2f}%)"
@@ -823,12 +868,24 @@ def fetch_watchlist_row_data(
         else:
             insider_status = "❌ TIADA JUALAN"
     else:
-        try:
-            chk_resp = requests.get(build_openinsider_url(tk, max_results=10), headers=OPENINSIDER_HEADERS, timeout=10)
-            if chk_resp.status_code == 200 and "unlock more content" in chk_resp.text.lower():
-                insider_status = "🔒 UNLOCK MORE CONTENT"
-        except Exception:
-            pass
+        fv_ins = str(nf_fb.get("insider_trans") or "").strip()
+        fv_ins_num = _parse_metric_number(fv_ins)
+        if fv_ins_num is not None:
+            if fv_ins_num > 0:
+                insider_status = f"✅ AKTIF (Belian {fv_ins})"
+            elif fv_ins_num <= -5.0:
+                insider_status = f"🚨 JUALAN UTAMA ({fv_ins})"
+            elif fv_ins_num < 0:
+                insider_status = f"⚠️ FAIL FORM 4 ({fv_ins})"
+            else:
+                insider_status = "❌ TIADA JUALAN"
+        else:
+            try:
+                chk_resp = requests.get(build_openinsider_url(tk, max_results=10), headers=OPENINSIDER_HEADERS, timeout=10)
+                if chk_resp.status_code == 200 and "unlock more content" in chk_resp.text.lower():
+                    insider_status = "🔒 UNLOCK MORE CONTENT"
+            except Exception:
+                pass
 
     # 2. YFinance fundamentals, technicals, splits & news
     mcap_val = 0.0
@@ -954,8 +1011,13 @@ def fetch_watchlist_row_data(
             except Exception:
                 pass
 
-            # Market Cap
-            mcap_val = float(_safe_float(info.get("marketCap")) or _safe_float(fast.get("marketCap")) or 0.0)
+            # Market Cap (with Finviz fallback)
+            mcap_val = float(
+                _safe_float(info.get("marketCap"))
+                or _safe_float(fast.get("marketCap"))
+                or _safe_float(nf_fb.get("market_cap"))
+                or 0.0
+            )
             if mcap_val > 0:
                 tier_tag = "Mega Cap" if mcap_val >= 200e9 else ("Large Cap" if mcap_val >= 10e9 else ("Mid Cap" if mcap_val >= 2e9 else "Small Cap"))
                 mcap_str = f"{_fmt_short_money(mcap_val)} ({tier_tag})"
@@ -970,12 +1032,13 @@ def fetch_watchlist_row_data(
             except Exception:
                 pass
 
-            # Price & Moving Averages
+            # Price & Moving Averages (with Finviz SMA50/SMA200 fallback)
             curr_p = float(
                 _safe_float(info.get("currentPrice"))
                 or _safe_float(info.get("regularMarketPrice"))
                 or _safe_float(fast.get("lastPrice"))
                 or _safe_float(chart_fb.get("price"))
+                or _safe_float(nf_fb.get("price"))
                 or etf_price
                 or 0.0
             )
@@ -989,8 +1052,20 @@ def fetch_watchlist_row_data(
                 except Exception:
                     pass
 
-            ma50 = float(_safe_float(info.get("fiftyDayAverage")) or _safe_float(fast.get("fiftyDayAverage")) or _safe_float(chart_fb.get("ma50")) or 0.0)
-            ma200 = float(_safe_float(info.get("twoHundredDayAverage")) or _safe_float(fast.get("twoHundredDayAverage")) or _safe_float(chart_fb.get("ma200")) or 0.0)
+            ma50 = float(
+                _safe_float(info.get("fiftyDayAverage"))
+                or _safe_float(fast.get("fiftyDayAverage"))
+                or _safe_float(chart_fb.get("ma50"))
+                or _safe_float(nf_fb.get("sma50"))
+                or 0.0
+            )
+            ma200 = float(
+                _safe_float(info.get("twoHundredDayAverage"))
+                or _safe_float(fast.get("twoHundredDayAverage"))
+                or _safe_float(chart_fb.get("ma200"))
+                or _safe_float(nf_fb.get("sma200"))
+                or 0.0
+            )
 
             if curr_p > 0:
                 if ma50 > 0 and ma200 > 0:
@@ -1046,14 +1121,19 @@ def fetch_watchlist_row_data(
             de_cell = f"{'✅' if de_ok else '❌'}: {de_ratio_str}"
             health_checks.append(de_ok)
 
-            # Return on Equity (ROE) — with statement fallback
+            # Return on Equity (ROE) — with statement & Finviz fallback
             roe_raw = _safe_float(info.get("returnOnEquity"))
             net_inc_stmt = _extract_stmt_value(inc, ["Net Income", "Net Income Common Stockholders"])
             if roe_raw is not None:
                 roe_pct = float(roe_raw) * 100.0 if abs(float(roe_raw)) <= 2.5 else float(roe_raw)
             else:
                 eq_stmt = _extract_stmt_value(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"])
-                roe_pct = (net_inc_stmt / eq_stmt * 100.0) if (net_inc_stmt != 0.0 and eq_stmt and eq_stmt != 0.0) else None
+                if net_inc_stmt != 0.0 and eq_stmt and eq_stmt != 0.0:
+                    roe_pct = net_inc_stmt / eq_stmt * 100.0
+                elif _safe_float(nf_fb.get("roe")) is not None:
+                    roe_pct = float(nf_fb["roe"])
+                else:
+                    roe_pct = None
 
             if roe_pct is not None and _safe_float(roe_pct) is not None:
                 roe_ok = roe_pct >= 12.0
@@ -1063,7 +1143,7 @@ def fetch_watchlist_row_data(
                 roe_cell = "❌: N/A"
                 health_checks.append(False)
 
-            # Price-to-Earnings (P/E) & PEG — with annual/quarterly income statement EPS & growth fallback
+            # Price-to-Earnings (P/E) & PEG — with annual/quarterly income statement EPS & Nasdaq/Finviz fallback
             pe_val = _safe_float(info.get("trailingPE")) or _safe_float(info.get("forwardPE"))
             peg_val = _safe_float(info.get("pegRatio")) or _safe_float(info.get("trailingPegRatio"))
             eps_val = _safe_float(info.get("trailingEps")) or _safe_float(info.get("forwardEps"))
@@ -1090,10 +1170,9 @@ def fetch_watchlist_row_data(
                 eps_val = curr_p / pe_val
 
             if eps_val is None or eps_val == 0.0:
-                nf_fb = _fetch_nasdaq_finviz_fallback(tk)
                 if nf_fb.get("price") and curr_p <= 0:
                     curr_p = float(nf_fb["price"])
-                if nf_fb.get("eps") is not None and nf_fb["eps"] != 0.0:
+                if nf_fb.get("eps") is not None and float(nf_fb["eps"]) != 0.0:
                     eps_val = float(nf_fb["eps"])
                 if pe_val is None and nf_fb.get("pe") is not None:
                     pe_val = float(nf_fb["pe"])
@@ -1127,9 +1206,9 @@ def fetch_watchlist_row_data(
                     pe_peg_cell = "❌: P/E N/A | PEG N/A"
                 health_checks.append(False)
 
-            # Liquidity Ratios (Current Ratio & Quick Ratio) — with balance sheet fallback
-            cr_val = _safe_float(info.get("currentRatio"))
-            qr_val = _safe_float(info.get("quickRatio"))
+            # Liquidity Ratios (Current Ratio & Quick Ratio) — with balance sheet & Finviz fallback
+            cr_val = _safe_float(info.get("currentRatio")) or _safe_float(nf_fb.get("cr"))
+            qr_val = _safe_float(info.get("quickRatio")) or _safe_float(nf_fb.get("qr"))
             curr_assets = _extract_stmt_value(bs, ["Current Assets", "Total Current Assets"])
             curr_liab = _extract_stmt_value(bs, ["Current Liabilities", "Total Current Liabilities"])
             if cr_val is None and curr_assets > 0 and curr_liab > 0:
@@ -1149,9 +1228,22 @@ def fetch_watchlist_row_data(
                 liquidity_cell = "❌: N/A"
                 health_checks.append(False)
 
-            ev = float(_safe_float(info.get("enterpriseValue")) or 0.0)
-            ebitda = float(_safe_float(info.get("ebitda")) or _extract_stmt_value(inc, ["EBITDA", "Normalized EBITDA"]) or 0.0)
-            ebit = float(_safe_float(info.get("ebit")) or _extract_stmt_value(inc, ["EBIT", "Operating Income"]) or ebitda or 0.0)
+            ev = float(_safe_float(info.get("enterpriseValue")) or _safe_float(nf_fb.get("ev")) or 0.0)
+            if ev <= 0 and mcap_val > 0:
+                ev = mcap_val + net_debt
+            ebitda = float(
+                _safe_float(info.get("ebitda"))
+                or _extract_stmt_value(inc, ["EBITDA", "Normalized EBITDA"])
+                or _safe_float(nf_fb.get("ebitda"))
+                or 0.0
+            )
+            ebit = float(
+                _safe_float(info.get("ebit"))
+                or _extract_stmt_value(inc, ["EBIT", "Operating Income"])
+                or _safe_float(nf_fb.get("ebit"))
+                or ebitda
+                or 0.0
+            )
             if ev > 0 and ebit > 0:
                 ev_ebit = round(ev / ebit, 1)
             if ebitda > 0:
@@ -1550,7 +1642,7 @@ with tab_watchlist:
         wl_top_n = st.slider(
             "Bilangan Saham Teratas untuk Dianalisis",
             min_value=5,
-            max_value=100,
+            max_value=50,
             value=min(15, max(5, len(filtered))),
             step=5,
             key="wl_top_n_slider",
@@ -1622,7 +1714,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v12|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v13|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
