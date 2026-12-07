@@ -45,7 +45,7 @@ OPENINSIDER_HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "http://openinsider.com",
+    "Referer": "http://openinsider.com/",
 }
 
 
@@ -283,6 +283,20 @@ def _extract_stmt_value(stmt_df: pd.DataFrame, candidates: list[str]) -> float:
     return 0.0
 
 
+def _safe_float(val) -> float | None:
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+        f_val = float(val)
+        if pd.isna(f_val) or f_val in (float("inf"), float("-inf")):
+            return None
+        return f_val
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=3600)
 def fetch_cashflow_debt_metrics(ticker: str) -> dict:
     tk = ticker.strip().upper()
@@ -300,38 +314,51 @@ def fetch_cashflow_debt_metrics(ticker: str) -> dict:
 
     try:
         t_obj = yf.Ticker(tk)
-        info = t_obj.info or {}
-        cf = t_obj.cashflow
-        bs = t_obj.balance_sheet
+        info = {}
+        try:
+            info = t_obj.info or {}
+        except Exception:
+            info = {}
 
-        ocf = float(info.get("operatingCashflow") or 0.0)
+        cf = None
+        bs = None
+        try:
+            cf = t_obj.cashflow
+        except Exception:
+            cf = None
+        try:
+            bs = t_obj.balance_sheet
+        except Exception:
+            bs = None
+
+        ocf = float(_safe_float(info.get("operatingCashflow")) or 0.0)
         if ocf == 0.0:
             ocf = _extract_stmt_value(cf, ["Operating Cash Flow", "Total Cash From Operating Activities"])
 
-        fcf = float(info.get("freeCashflow") or 0.0)
+        fcf = float(_safe_float(info.get("freeCashflow")) or 0.0)
         if fcf == 0.0:
             capex = _extract_stmt_value(cf, ["Capital Expenditure", "Capital Expenditures"])
             if ocf != 0.0 or capex != 0.0:
                 fcf = ocf + capex if capex < 0 else ocf - capex
 
-        total_debt = float(info.get("totalDebt") or 0.0)
+        total_debt = float(_safe_float(info.get("totalDebt")) or 0.0)
         if total_debt == 0.0:
-            total_debt = _extract_stmt_value(bs, ["Total Debt", "Long Term Debt And Capital Lease Obligation"])
+            total_debt = _extract_stmt_value(bs, ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Current Debt And Capital Lease Obligation"])
 
-        total_cash = float(info.get("totalCash") or 0.0)
+        total_cash = float(_safe_float(info.get("totalCash")) or 0.0)
         if total_cash == 0.0:
             total_cash = _extract_stmt_value(
                 bs,
-                ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
+                ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments", "Cash Financial"],
             )
 
         net_debt = total_debt - total_cash
 
-        dte_raw = info.get("debtToEquity")
-        if dte_raw is not None and pd.notna(dte_raw):
+        dte_raw = _safe_float(info.get("debtToEquity"))
+        if dte_raw is not None:
             dte_pct = float(dte_raw)
         else:
-            equity = _extract_stmt_value(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest"])
+            equity = _extract_stmt_value(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"])
             dte_pct = (total_debt / equity * 100.0) if equity and equity != 0 else 0.0
 
         return {
@@ -389,6 +416,9 @@ def fetch_watchlist_row_data(
 ) -> dict:
     tk = ticker.strip().upper()
 
+    # Small pacing pause to avoid Yahoo Finance burst throttling
+    time.sleep(0.25)
+
     # 1. OpenInsider status
     oi_df = fetch_openinsider_ticker(tk, use_chromium_fallback=use_chromium_fallback, max_results=50)
     insider_status = "⚠️ TIADA REKOD"
@@ -405,6 +435,13 @@ def fetch_watchlist_row_data(
             insider_status = "✅ AKTIF (Belian Insider)"
         else:
             insider_status = "❌ TIADA JUALAN"
+    else:
+        try:
+            chk_resp = requests.get(build_openinsider_url(tk, max_results=10), headers=OPENINSIDER_HEADERS, timeout=10)
+            if chk_resp.status_code == 200 and "unlock more content" in chk_resp.text.lower():
+                insider_status = "🔒 UNLOCK MORE CONTENT"
+        except Exception:
+            pass
 
     # 2. YFinance fundamentals, technicals, splits & news
     mcap_val = 0.0
@@ -434,9 +471,30 @@ def fetch_watchlist_row_data(
     if yf is not None and tk:
         try:
             t_obj = yf.Ticker(tk)
-            info = t_obj.info or {}
+            info = {}
+            try:
+                info = t_obj.info or {}
+            except Exception:
+                info = {}
 
-            ex_raw = str(info.get("exchange") or info.get("fullExchangeName") or "")
+            fast = {}
+            try:
+                fast = dict(t_obj.fast_info) if getattr(t_obj, "fast_info", None) is not None else {}
+            except Exception:
+                fast = {}
+
+            bs = None
+            inc = None
+            try:
+                bs = t_obj.balance_sheet
+            except Exception:
+                bs = None
+            try:
+                inc = t_obj.income_stmt
+            except Exception:
+                inc = None
+
+            ex_raw = str(info.get("exchange") or info.get("fullExchangeName") or fast.get("exchange") or "")
             tv_url = _build_tradingview_url(tk, ex_raw)
 
             # Top Institutional / Major Holder
@@ -456,7 +514,7 @@ def fetch_watchlist_row_data(
                 pass
 
             # Market Cap
-            mcap_val = float(info.get("marketCap") or 0.0)
+            mcap_val = float(_safe_float(info.get("marketCap")) or _safe_float(fast.get("marketCap")) or 0.0)
             if mcap_val > 0:
                 tier_tag = "Mega Cap" if mcap_val >= 200e9 else ("Large Cap" if mcap_val >= 10e9 else ("Mid Cap" if mcap_val >= 2e9 else "Small Cap"))
                 mcap_str = f"{_fmt_short_money(mcap_val)} ({tier_tag})"
@@ -472,9 +530,15 @@ def fetch_watchlist_row_data(
                 pass
 
             # Price & Moving Averages
-            curr_p = float(info.get("currentPrice") or info.get("regularMarketPrice") or etf_price or 0.0)
-            ma50 = float(info.get("fiftyDayAverage") or 0.0)
-            ma200 = float(info.get("twoHundredDayAverage") or 0.0)
+            curr_p = float(
+                _safe_float(info.get("currentPrice"))
+                or _safe_float(info.get("regularMarketPrice"))
+                or _safe_float(fast.get("lastPrice"))
+                or etf_price
+                or 0.0
+            )
+            ma50 = float(_safe_float(info.get("fiftyDayAverage")) or _safe_float(fast.get("fiftyDayAverage")) or 0.0)
+            ma200 = float(_safe_float(info.get("twoHundredDayAverage")) or _safe_float(fast.get("twoHundredDayAverage")) or 0.0)
 
             if curr_p > 0:
                 if ma50 > 0 and ma200 > 0:
@@ -530,10 +594,16 @@ def fetch_watchlist_row_data(
             de_cell = f"{'✅' if de_ok else '❌'}: {de_ratio_str}"
             health_checks.append(de_ok)
 
-            # Return on Equity (ROE)
-            roe_raw = info.get("returnOnEquity")
-            if roe_raw is not None and pd.notna(roe_raw):
+            # Return on Equity (ROE) — with statement fallback
+            roe_raw = _safe_float(info.get("returnOnEquity"))
+            if roe_raw is not None:
                 roe_pct = float(roe_raw) * 100.0 if abs(float(roe_raw)) <= 2.5 else float(roe_raw)
+            else:
+                net_inc_stmt = _extract_stmt_value(inc, ["Net Income", "Net Income Common Stockholders"])
+                eq_stmt = _extract_stmt_value(bs, ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"])
+                roe_pct = (net_inc_stmt / eq_stmt * 100.0) if (net_inc_stmt != 0.0 and eq_stmt and eq_stmt != 0.0) else None
+
+            if roe_pct is not None and _safe_float(roe_pct) is not None:
                 roe_ok = roe_pct >= 12.0
                 roe_cell = f"{'✅' if roe_ok else '❌'}: {roe_pct:.2f}%"
                 health_checks.append(roe_ok)
@@ -541,11 +611,12 @@ def fetch_watchlist_row_data(
                 roe_cell = "❌: N/A"
                 health_checks.append(False)
 
-            # Price-to-Earnings (P/E) & PEG
-            pe_raw = info.get("trailingPE") or info.get("forwardPE")
-            peg_raw = info.get("pegRatio") or info.get("trailingPegRatio")
-            pe_val = float(pe_raw) if pe_raw is not None and pd.notna(pe_raw) else None
-            peg_val = float(peg_raw) if peg_raw is not None and pd.notna(peg_raw) else None
+            # Price-to-Earnings (P/E) & PEG — with EPS fallback
+            pe_val = _safe_float(info.get("trailingPE")) or _safe_float(info.get("forwardPE"))
+            peg_val = _safe_float(info.get("pegRatio")) or _safe_float(info.get("trailingPegRatio"))
+            eps_val = _safe_float(info.get("trailingEps"))
+            if pe_val is None and curr_p > 0 and eps_val and eps_val > 0:
+                pe_val = curr_p / eps_val
 
             if pe_val is not None or peg_val is not None:
                 pe_txt = f"P/E {pe_val:.2f}" if pe_val is not None else "P/E N/A"
@@ -557,11 +628,17 @@ def fetch_watchlist_row_data(
                 pe_peg_cell = "❌: N/A"
                 health_checks.append(False)
 
-            # Liquidity Ratios (Current Ratio & Quick Ratio)
-            curr_ratio = info.get("currentRatio")
-            quick_ratio = info.get("quickRatio")
-            cr_val = float(curr_ratio) if curr_ratio is not None and pd.notna(curr_ratio) else None
-            qr_val = float(quick_ratio) if quick_ratio is not None and pd.notna(quick_ratio) else None
+            # Liquidity Ratios (Current Ratio & Quick Ratio) — with balance sheet fallback
+            cr_val = _safe_float(info.get("currentRatio"))
+            qr_val = _safe_float(info.get("quickRatio"))
+            curr_assets = _extract_stmt_value(bs, ["Current Assets", "Total Current Assets"])
+            curr_liab = _extract_stmt_value(bs, ["Current Liabilities", "Total Current Liabilities"])
+            if cr_val is None and curr_assets > 0 and curr_liab > 0:
+                cr_val = curr_assets / curr_liab
+            if qr_val is None and curr_liab > 0:
+                inv_val = _extract_stmt_value(bs, ["Inventory", "Inventories"])
+                if curr_assets > 0:
+                    qr_val = (curr_assets - inv_val) / curr_liab
 
             if cr_val is not None or qr_val is not None:
                 cr_txt = f"CR {cr_val:.2f}" if cr_val is not None else "CR N/A"
@@ -573,16 +650,15 @@ def fetch_watchlist_row_data(
                 liquidity_cell = "❌: N/A"
                 health_checks.append(False)
 
-            ev = float(info.get("enterpriseValue") or 0.0)
-            ebitda = float(info.get("ebitda") or 0.0)
-            ebit = float(info.get("ebit") or ebitda or 0.0)
+            ev = float(_safe_float(info.get("enterpriseValue")) or 0.0)
+            ebitda = float(_safe_float(info.get("ebitda")) or _extract_stmt_value(inc, ["EBITDA", "Normalized EBITDA"]) or 0.0)
+            ebit = float(_safe_float(info.get("ebit")) or _extract_stmt_value(inc, ["EBIT", "Operating Income"]) or ebitda or 0.0)
             if ev > 0 and ebit > 0:
                 ev_ebit = round(ev / ebit, 1)
             if ebitda > 0:
                 net_debt_ebitda = round(net_debt / ebitda, 1)
 
-            rev_growth = info.get("revenueGrowth")
-            eps_val = info.get("trailingEps")
+            rev_growth = _safe_float(info.get("revenueGrowth"))
             rev_txt = f"Rev {rev_growth * 100:+.1f}% YoY" if rev_growth is not None else "Laporan Kewangan"
             eps_txt = f" | EPS {eps_val:.2f}" if eps_val is not None else ""
             official_fig = f"Terkini ({rev_txt}{eps_txt})"
@@ -971,7 +1047,7 @@ with tab_watchlist:
         wl_top_n = st.slider(
             "Bilangan Saham Teratas untuk Dianalisis",
             min_value=5,
-            max_value=200,
+            max_value=50,
             value=min(15, max(5, len(filtered))),
             step=5,
             key="wl_top_n_slider",
@@ -1043,9 +1119,12 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v3|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v4|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
+        if run_wl_btn:
+            fetch_watchlist_row_data.clear()
+            fetch_cashflow_debt_metrics.clear()
         wl_rows = []
         wl_prog = st.progress(0.0)
         tot_wl = max(len(target_items), 1)
@@ -1133,7 +1212,7 @@ with tab_watchlist:
                 s = str(val)
                 if "AKTIF" in s or "TIADA JUALAN" in s:
                     return "color: #274e13; font-weight: bold;"
-                if "JUALAN UTAMA" in s or "FAIL FORM 4" in s:
+                if "JUALAN UTAMA" in s or "FAIL FORM 4" in s or "UNLOCK" in s:
                     return "color: #990000; font-weight: bold;"
                 return ""
 
