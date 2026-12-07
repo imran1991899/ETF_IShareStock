@@ -271,7 +271,7 @@ def summarize_insider_for_date(
     return num_buyers, num_sellers, net_insiders, matched
 
 
-def _extract_stmt_value(stmt_df: pd.DataFrame, candidates: list[str]) -> float:
+def _extract_stmt_value(stmt_df: pd.DataFrame, candidates: list[str], sum_ttm: bool = False) -> float:
     if stmt_df is None or stmt_df.empty:
         return 0.0
     for cand in candidates:
@@ -279,6 +279,8 @@ def _extract_stmt_value(stmt_df: pd.DataFrame, candidates: list[str]) -> float:
             if cand.lower() in str(idx_label).lower():
                 row_vals = pd.to_numeric(stmt_df.loc[idx_label], errors="coerce").dropna()
                 if not row_vals.empty:
+                    if sum_ttm:
+                        return float(row_vals.iloc[:4].sum())
                     return float(row_vals.iloc[0])
     return 0.0
 
@@ -485,6 +487,7 @@ def fetch_watchlist_row_data(
 
             bs = None
             inc = None
+            q_inc = None
             try:
                 bs = t_obj.balance_sheet
             except Exception:
@@ -493,6 +496,10 @@ def fetch_watchlist_row_data(
                 inc = t_obj.income_stmt
             except Exception:
                 inc = None
+            try:
+                q_inc = t_obj.quarterly_income_stmt
+            except Exception:
+                q_inc = None
 
             ex_raw = str(info.get("exchange") or info.get("fullExchangeName") or fast.get("exchange") or "")
             tv_url = _build_tradingview_url(tk, ex_raw)
@@ -537,6 +544,16 @@ def fetch_watchlist_row_data(
                 or etf_price
                 or 0.0
             )
+            if curr_p <= 0:
+                try:
+                    hist_5d = t_obj.history(period="5d")
+                    if hist_5d is not None and not hist_5d.empty and "Close" in hist_5d.columns:
+                        last_c = _safe_float(hist_5d["Close"].dropna().iloc[-1])
+                        if last_c and last_c > 0:
+                            curr_p = float(last_c)
+                except Exception:
+                    pass
+
             ma50 = float(_safe_float(info.get("fiftyDayAverage")) or _safe_float(fast.get("fiftyDayAverage")) or 0.0)
             ma200 = float(_safe_float(info.get("twoHundredDayAverage")) or _safe_float(fast.get("twoHundredDayAverage")) or 0.0)
 
@@ -611,19 +628,28 @@ def fetch_watchlist_row_data(
                 roe_cell = "❌: N/A"
                 health_checks.append(False)
 
-            # Price-to-Earnings (P/E) & PEG — with income statement EPS & growth fallback
+            # Price-to-Earnings (P/E) & PEG — with annual/quarterly income statement EPS & growth fallback
             pe_val = _safe_float(info.get("trailingPE")) or _safe_float(info.get("forwardPE"))
             peg_val = _safe_float(info.get("pegRatio")) or _safe_float(info.get("trailingPegRatio"))
             eps_val = _safe_float(info.get("trailingEps")) or _safe_float(info.get("forwardEps"))
 
             if eps_val is None or eps_val == 0.0:
-                stmt_eps = _extract_stmt_value(inc, ["Diluted EPS", "Basic EPS"])
-                if stmt_eps != 0.0:
-                    eps_val = stmt_eps
-                elif net_inc_stmt != 0.0:
-                    sh_stmt = _extract_stmt_value(inc, ["Diluted Average Shares", "Basic Average Shares"])
-                    if sh_stmt and sh_stmt != 0.0:
-                        eps_val = net_inc_stmt / sh_stmt
+                q_eps = _extract_stmt_value(q_inc, ["Diluted EPS", "Basic EPS"], sum_ttm=True)
+                if q_eps != 0.0:
+                    eps_val = q_eps
+                else:
+                    stmt_eps = _extract_stmt_value(inc, ["Diluted EPS", "Basic EPS"])
+                    if stmt_eps != 0.0:
+                        eps_val = stmt_eps
+                    else:
+                        q_ni = _extract_stmt_value(q_inc, ["Net Income", "Net Income Common Stockholders"], sum_ttm=True)
+                        q_sh = _extract_stmt_value(q_inc, ["Diluted Average Shares", "Basic Average Shares"])
+                        if q_ni != 0.0 and q_sh and q_sh != 0.0:
+                            eps_val = q_ni / q_sh
+                        elif net_inc_stmt != 0.0:
+                            sh_stmt = _extract_stmt_value(inc, ["Diluted Average Shares", "Basic Average Shares"])
+                            if sh_stmt and sh_stmt != 0.0:
+                                eps_val = net_inc_stmt / sh_stmt
 
             if pe_val is None and curr_p > 0 and eps_val is not None and eps_val != 0.0:
                 pe_val = curr_p / eps_val
@@ -1065,7 +1091,7 @@ with tab_watchlist:
         wl_top_n = st.slider(
             "Bilangan Saham Teratas untuk Dianalisis",
             min_value=5,
-            max_value=100,
+            max_value=50,
             value=min(15, max(5, len(filtered))),
             step=5,
             key="wl_top_n_slider",
@@ -1137,7 +1163,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v5|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v6|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
