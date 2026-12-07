@@ -49,6 +49,54 @@ OPENINSIDER_HEADERS = {
 }
 
 
+def _make_yf_session() -> requests.Session:
+    sess = requests.Session()
+    sess.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    return sess
+
+
+def _fetch_yahoo_chart_fallback(ticker: str) -> dict:
+    res = {"price": None, "ma50": None, "ma200": None, "exchange": ""}
+    tk = ticker.strip().upper()
+    if not tk:
+        return res
+    for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            url = f"{host}/v8/finance/chart/{quote_plus(tk)}?range=1y&interval=1d"
+            resp = requests.get(url, headers=OPENINSIDER_HEADERS, timeout=15)
+            if resp.status_code != 200:
+                continue
+            payload = resp.json()
+            chart_res = (payload.get("chart") or {}).get("result") or []
+            if not chart_res:
+                continue
+            item = chart_res[0]
+            meta = item.get("meta") or {}
+            res["exchange"] = str(meta.get("exchangeName") or meta.get("fullExchangeName") or "")
+            price_val = _safe_float(meta.get("regularMarketPrice"))
+            closes_raw = (((item.get("indicators") or {}).get("quote") or [{}])[0]).get("close") or []
+            closes = [float(x) for x in closes_raw if _safe_float(x) is not None and float(x) > 0]
+            if price_val is None and closes:
+                price_val = closes[-1]
+            res["price"] = price_val
+            if len(closes) >= 50:
+                res["ma50"] = sum(closes[-50:]) / 50.0
+            if len(closes) >= 200:
+                res["ma200"] = sum(closes[-200:]) / 200.0
+            if res["price"] is not None:
+                return res
+        except Exception:
+            continue
+    return res
+
+
 def build_openinsider_url(ticker: str, max_results: int = 100) -> str:
     clean_tk = quote_plus(ticker.strip().upper())
     return (
@@ -315,12 +363,17 @@ def fetch_cashflow_debt_metrics(ticker: str) -> dict:
         return empty_res
 
     try:
-        t_obj = yf.Ticker(tk)
+        sess = _make_yf_session()
+        t_obj = yf.Ticker(tk, session=sess)
         info = {}
         try:
             info = t_obj.info or {}
         except Exception:
-            info = {}
+            try:
+                t_obj = yf.Ticker(tk, session=_make_yf_session())
+                info = t_obj.info or {}
+            except Exception:
+                info = {}
 
         cf = None
         bs = None
@@ -469,15 +522,24 @@ def fetch_watchlist_row_data(
     de_cell = "❌: N/A"
     health_checks: list[bool] = []
     tv_url = _build_tradingview_url(tk)
+    crumb_err = False
 
     if yf is not None and tk:
         try:
-            t_obj = yf.Ticker(tk)
+            sess = _make_yf_session()
+            t_obj = yf.Ticker(tk, session=sess)
             info = {}
             try:
                 info = t_obj.info or {}
-            except Exception:
-                info = {}
+            except Exception as exc_info:
+                if "Invalid Crumb" in str(exc_info) or "401" in str(exc_info):
+                    crumb_err = True
+                try:
+                    t_obj = yf.Ticker(tk, session=_make_yf_session())
+                    info = t_obj.info or {}
+                    crumb_err = False
+                except Exception:
+                    info = {}
 
             fast = {}
             try:
@@ -501,7 +563,8 @@ def fetch_watchlist_row_data(
             except Exception:
                 q_inc = None
 
-            ex_raw = str(info.get("exchange") or info.get("fullExchangeName") or fast.get("exchange") or "")
+            chart_fb = _fetch_yahoo_chart_fallback(tk)
+            ex_raw = str(info.get("exchange") or info.get("fullExchangeName") or fast.get("exchange") or chart_fb.get("exchange") or "")
             tv_url = _build_tradingview_url(tk, ex_raw)
 
             # Top Institutional / Major Holder
@@ -541,6 +604,7 @@ def fetch_watchlist_row_data(
                 _safe_float(info.get("currentPrice"))
                 or _safe_float(info.get("regularMarketPrice"))
                 or _safe_float(fast.get("lastPrice"))
+                or _safe_float(chart_fb.get("price"))
                 or etf_price
                 or 0.0
             )
@@ -554,8 +618,8 @@ def fetch_watchlist_row_data(
                 except Exception:
                     pass
 
-            ma50 = float(_safe_float(info.get("fiftyDayAverage")) or _safe_float(fast.get("fiftyDayAverage")) or 0.0)
-            ma200 = float(_safe_float(info.get("twoHundredDayAverage")) or _safe_float(fast.get("twoHundredDayAverage")) or 0.0)
+            ma50 = float(_safe_float(info.get("fiftyDayAverage")) or _safe_float(fast.get("fiftyDayAverage")) or _safe_float(chart_fb.get("ma50")) or 0.0)
+            ma200 = float(_safe_float(info.get("twoHundredDayAverage")) or _safe_float(fast.get("twoHundredDayAverage")) or _safe_float(chart_fb.get("ma200")) or 0.0)
 
             if curr_p > 0:
                 if ma50 > 0 and ma200 > 0:
@@ -670,7 +734,9 @@ def fetch_watchlist_row_data(
                 pe_peg_cell = f"{'✅' if pe_ok else '❌'}: {pe_txt} | {peg_txt}"
                 health_checks.append(pe_ok)
             else:
-                if eps_val is None or eps_val == 0.0:
+                if crumb_err and (eps_val is None or eps_val == 0.0):
+                    pe_peg_cell = "❌: N/A (401 Crumb)"
+                elif eps_val is None or eps_val == 0.0:
                     pe_peg_cell = "❌: N/A (No EPS)"
                 else:
                     pe_peg_cell = "❌: P/E N/A | PEG N/A"
@@ -1166,7 +1232,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v7|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v8|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
