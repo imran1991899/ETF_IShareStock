@@ -670,7 +670,10 @@ def fetch_watchlist_row_data(
                 pe_peg_cell = f"{'✅' if pe_ok else '❌'}: {pe_txt} | {peg_txt}"
                 health_checks.append(pe_ok)
             else:
-                pe_peg_cell = "❌: N/A"
+                if eps_val is None or eps_val == 0.0:
+                    pe_peg_cell = "❌: N/A (No EPS)"
+                else:
+                    pe_peg_cell = "❌: P/E N/A | PEG N/A"
                 health_checks.append(False)
 
             # Liquidity Ratios (Current Ratio & Quick Ratio) — with balance sheet fallback
@@ -1163,7 +1166,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v6|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v7|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
