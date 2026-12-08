@@ -22,8 +22,8 @@ except ImportError:
 try:
     from download_daily import DAILY_DIR, DATES_LIST_FILE, parse_holdings_bytes, run_chromium_daily_download
 except ImportError:
-    DAILY_DIR = os.path.join(_BASE_DIR, "data", "daily") if os.path.exists(os.path.join(_BASE_DIR, "data", "daily")) else os.path.join("data", "daily")
-    DATES_LIST_FILE = os.path.join(_BASE_DIR, "data", "available_as_of_dates.txt") if os.path.exists(os.path.join(_BASE_DIR, "data", "available_as_of_dates.txt")) else os.path.join("data", "available_as_of_dates.txt")
+    DAILY_DIR = os.path.join("data", "daily")
+    DATES_LIST_FILE = os.path.join("data", "available_as_of_dates.txt")
     parse_holdings_bytes = None
     run_chromium_daily_download = None
 
@@ -909,9 +909,6 @@ def fetch_watchlist_row_data(
     pe_peg_cell = "❌: N/A"
     liquidity_cell = "❌: N/A"
     de_cell = "❌: N/A"
-    sma20_cell = "price above sma20 ❌"
-    sma50_cell = "price above sma50 ❌"
-    sma200_cell = "price above sma200 ❌"
     daily_svg = _build_sparkline_svg_uri([])
     week_svg = _build_sparkline_svg_uri([])
     month_svg = _build_sparkline_svg_uri([])
@@ -1062,21 +1059,12 @@ def fetch_watchlist_row_data(
                 or _safe_float(nf_fb.get("sma50"))
                 or 0.0
             )
-            ma200 = float(_safe_float(nf_fb.get("sma20")) or 0.0)
-            sma20_cell = (
-                f"price above sma20 {'✅' if curr_p > sma20_val else '❌'}"
-                if (curr_p > 0 and sma20_val > 0)
-                else "price above sma20 ❌"
-            )
-            sma50_cell = (
-                f"price above sma50 {'✅' if curr_p > ma50 else '❌'}"
-                if (curr_p > 0 and ma50 > 0)
-                else "price above sma50 ❌"
-            )
-            sma200_cell = (
-                f"price above sma200 {'✅' if curr_p > ma200 else '❌'}"
-                if (curr_p > 0 and ma200 > 0)
-                else "price above sma200 ❌"
+            ma200 = float(
+                _safe_float(info.get("twoHundredDayAverage"))
+                or _safe_float(fast.get("twoHundredDayAverage"))
+                or _safe_float(chart_fb.get("ma200"))
+                or _safe_float(nf_fb.get("sma200"))
+                or 0.0
             )
 
             if curr_p > 0:
@@ -1325,9 +1313,6 @@ def fetch_watchlist_row_data(
         "Return on Equity (ROE)": roe_cell,
         "Price-to-Earnings (P/E) & PEG": pe_peg_cell,
         "Liquidity Ratios": liquidity_cell,
-        "20-Day Simple Moving Average": sma20_cell,
-        "50-Day Simple Moving Average": sma50_cell,
-        "200-Day Simple Moving Average": sma200_cell,
         "daily": daily_svg,
         "week": week_svg,
         "month": month_svg,
@@ -1451,19 +1436,8 @@ def load_daily_files() -> dict[str, pd.DataFrame]:
         dt_name = os.path.splitext(os.path.basename(fp))[0]
         with open(fp, "rb") as f:
             content = f.read()
-        df_d = None
-        parsed_dt = dt_name
         if parse_holdings_bytes is not None:
-            try:
-                df_d, parsed_dt = parse_holdings_bytes(content, fallback_date=dt_name)
-            except Exception:
-                df_d = None
-        if df_d is None or (hasattr(df_d, "empty") and df_d.empty):
-            try:
-                df_d, parsed_dt = _fallback_parse_holdings_bytes(content, fallback_date=dt_name)
-            except Exception:
-                df_d = None
-        if df_d is not None and not df_d.empty:
+            df_d, parsed_dt = parse_holdings_bytes(content, fallback_date=dt_name)
             snapshots[parsed_dt or dt_name] = df_d
     return dict(sorted(snapshots.items(), reverse=True))
 
@@ -1847,9 +1821,6 @@ with tab_watchlist:
                 "Return on Equity (ROE)",
                 "Price-to-Earnings (P/E) & PEG",
                 "Liquidity Ratios",
-                "20-Day Simple Moving Average",
-                "50-Day Simple Moving Average",
-                "200-Day Simple Moving Average",
             ]:
                 if pf_col in df_to_style.columns:
                     styler = styler.map(_color_pass_fail, subset=[pf_col])
