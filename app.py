@@ -22,8 +22,8 @@ except ImportError:
 try:
     from download_daily import DAILY_DIR, DATES_LIST_FILE, parse_holdings_bytes, run_chromium_daily_download
 except ImportError:
-    DAILY_DIR = os.path.join("data", "daily")
-    DATES_LIST_FILE = os.path.join("data", "available_as_of_dates.txt")
+    DAILY_DIR = os.path.join(_BASE_DIR, "data", "daily") if os.path.exists(os.path.join(_BASE_DIR, "data", "daily")) else os.path.join("data", "daily")
+    DATES_LIST_FILE = os.path.join(_BASE_DIR, "data", "available_as_of_dates.txt") if os.path.exists(os.path.join(_BASE_DIR, "data", "available_as_of_dates.txt")) else os.path.join("data", "available_as_of_dates.txt")
     parse_holdings_bytes = None
     run_chromium_daily_download = None
 
@@ -1436,8 +1436,19 @@ def load_daily_files() -> dict[str, pd.DataFrame]:
         dt_name = os.path.splitext(os.path.basename(fp))[0]
         with open(fp, "rb") as f:
             content = f.read()
+        df_d = None
+        parsed_dt = dt_name
         if parse_holdings_bytes is not None:
-            df_d, parsed_dt = parse_holdings_bytes(content, fallback_date=dt_name)
+            try:
+                df_d, parsed_dt = parse_holdings_bytes(content, fallback_date=dt_name)
+            except Exception:
+                df_d = None
+        if df_d is None or (hasattr(df_d, "empty") and df_d.empty):
+            try:
+                df_d, parsed_dt = _fallback_parse_holdings_bytes(content, fallback_date=dt_name)
+            except Exception:
+                df_d = None
+        if df_d is not None and not df_d.empty:
             snapshots[parsed_dt or dt_name] = df_d
     return dict(sorted(snapshots.items(), reverse=True))
 
