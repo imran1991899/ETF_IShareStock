@@ -1062,7 +1062,7 @@ def fetch_watchlist_row_data(
                 or _safe_float(nf_fb.get("sma50"))
                 or 0.0
             )
-            ma200 = = float(_safe_float(nf_fb.get("sma20")) or 0.0)
+            ma200 = float(_safe_float(nf_fb.get("sma20")) or 0.0)
             sma20_cell = (
                 f"price above sma20 {'✅' if curr_p > sma20_val else '❌'}"
                 if (curr_p > 0 and sma20_val > 0)
