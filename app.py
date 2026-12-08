@@ -1427,71 +1427,6 @@ def trigger_and_wait_workflow(
     return False, "Timed out waiting for GitHub Action to complete. Check GitHub Actions tab and refresh."
 
 
-def _fallback_parse_holdings_bytes(content: bytes, fallback_date: str) -> tuple[pd.DataFrame, str]:
-    text = content.decode("utf-8-sig", errors="replace")
-    lines = text.splitlines()
-    header_idx = 0
-    for idx, line in enumerate(lines):
-        low = line.lower()
-        if "ticker" in low and ("name" in low or "weight" in low or "shares" in low):
-            header_idx = idx
-            break
-
-    csv_body = "\n".join(lines[header_idx:])
-    df = pd.read_csv(io.StringIO(csv_body))
-    df.columns = [re.sub(r"\s+", " ", str(c).replace("\xa0", " ")).strip() for c in df.columns]
-
-    rename_cols = {}
-    for c in df.columns:
-        cl = c.lower()
-        if cl in ("ticker", "symbol"):
-            rename_cols[c] = "Ticker"
-        elif cl in ("name", "company name", "security name"):
-            rename_cols[c] = "Name"
-        elif cl == "sector":
-            rename_cols[c] = "Sector"
-        elif cl in ("location", "country", "region"):
-            rename_cols[c] = "Location"
-        elif "weight" in cl:
-            rename_cols[c] = "Weight (%)"
-        elif cl in ("shares", "quantity"):
-            rename_cols[c] = "Shares"
-        elif cl == "price":
-            rename_cols[c] = "Price"
-        elif "market value" in cl:
-            rename_cols[c] = "Market Value"
-        elif "asset class" in cl:
-            rename_cols[c] = "Asset Class"
-        elif "market currency" in cl or cl == "currency":
-            rename_cols[c] = "Market Currency"
-    df = df.rename(columns=rename_cols)
-
-    if "Ticker" in df.columns:
-        df["Ticker"] = df["Ticker"].astype(str).str.strip()
-        df = df[df["Ticker"].ne("") & df["Ticker"].str.lower().ne("nan") & ~df["Ticker"].str.startswith("--")]
-
-    for num_c in ["Weight (%)", "Shares", "Price", "Market Value"]:
-        if num_c in df.columns:
-            cleaned_num = (
-                df[num_c]
-                .astype(str)
-                .str.replace("$", "", regex=False)
-                .str.replace("%", "", regex=False)
-                .str.replace(",", "", regex=False)
-                .str.strip()
-            )
-            df[num_c] = pd.to_numeric(cleaned_num, errors="coerce")
-
-    parsed_dt = fallback_date
-    for line in lines[: max(header_idx, 5)]:
-        m_dt = re.search(r"(\d{4}-\d{2}-\d{2})", line)
-        if m_dt:
-            parsed_dt = m_dt.group(1)
-            break
-
-    return df, parsed_dt
-
-
 @st.cache_data(ttl=60)
 def load_daily_files() -> dict[str, pd.DataFrame]:
     os.makedirs(DAILY_DIR, exist_ok=True)
@@ -1501,19 +1436,8 @@ def load_daily_files() -> dict[str, pd.DataFrame]:
         dt_name = os.path.splitext(os.path.basename(fp))[0]
         with open(fp, "rb") as f:
             content = f.read()
-        df_d = None
-        parsed_dt = dt_name
         if parse_holdings_bytes is not None:
-            try:
-                df_d, parsed_dt = parse_holdings_bytes(content, fallback_date=dt_name)
-            except Exception:
-                df_d = None
-        if df_d is None or (hasattr(df_d, "empty") and df_d.empty):
-            try:
-                df_d, parsed_dt = _fallback_parse_holdings_bytes(content, fallback_date=dt_name)
-            except Exception:
-                df_d = None
-        if df_d is not None and not df_d.empty:
+            df_d, parsed_dt = parse_holdings_bytes(content, fallback_date=dt_name)
             snapshots[parsed_dt or dt_name] = df_d
     return dict(sorted(snapshots.items(), reverse=True))
 
@@ -2295,4 +2219,3 @@ with tab6:
             height=500,
             column_config=_build_number_column_config(cf_merged),
         )
-```[cite: 3]
