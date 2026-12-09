@@ -1791,7 +1791,6 @@ def build_investing_style_price_chart(
         height=520,
         margin=dict(t=60, b=65, l=50, r=70),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-        # Vertical & horizontal crosshair lines following the cursor + price text on y-axis
         xaxis=dict(
             showspikes=True,
             spikemode="across",
@@ -1809,7 +1808,6 @@ def build_investing_style_price_chart(
             spikedash="dash",
             spikecolor="#94a3b8",
             spikethickness=1,
-            showspike=True,
             tickformat=",.2f",
             showline=True,
             linecolor="#475569",
