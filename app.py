@@ -9,6 +9,7 @@ import plotly.express as px
 import requests
 import streamlit as st
 import plotly.graph_objects as go
+import streamlit.components.v1 as components
 
 try:
     from bs4 import BeautifulSoup
@@ -2452,10 +2453,67 @@ with tab2:
                 exact_diff_shares=ex_diff,
                 exact_action=ex_act,
             )
-            st.plotly_chart(
+st.plotly_chart(
                 fig_price,
                 use_container_width=True,
                 config={"displayModeBar": True, "scrollZoom": True},
+            )
+
+            price_candidates: list[float] = []
+            for dt_k in sorted(snapshots.keys()):
+                sub_p = snapshots[dt_k][snapshots[dt_k]["Ticker"].astype(str).str.strip().str.upper() == chosen_ticker]
+                if not sub_p.empty and "Price" in sub_p.columns:
+                    p_num = pd.to_numeric(sub_p["Price"], errors="coerce").dropna()
+                    if not p_num.empty:
+                        price_candidates.extend([float(x) for x in p_num.tolist() if float(x) > 0])
+
+            y_min_val = min(price_candidates) if price_candidates else 0.0
+            y_max_val = max(price_candidates) if price_candidates else 1.0
+            if y_max_val == y_min_val:
+                y_max_val = y_min_val + 0.01
+
+            components.html(
+                f"""
+                <div id="y-axis-price-tracker" style="font-family: sans-serif; font-size: 12px; color: #e2e8f0; display: flex; align-items: center; gap: 8px; padding: 2px 6px;">
+                    <span style="color: #94a3b8;">Y-Axis Cursor Price:</span>
+                    <span id="live-y-price" style="background: #1e293b; border: 1px solid #64748b; color: #f8fafc; padding: 2px 8px; border-radius: 4px; font-weight: 600;">--</span>
+                </div>
+                <script>
+                (function() {{
+                    const yMin = {y_min_val};
+                    const yMax = {y_max_val};
+                    const badge = document.getElementById("live-y-price");
+                    const parentDoc = window.parent.document;
+
+                    function attachListener() {{
+                        const plots = parentDoc.querySelectorAll(".js-plotly-plot");
+                        if (!plots || plots.length === 0) return false;
+                        const plot = plots[plots.length - 1];
+                        const grid = plot.querySelector(".gridlayer") || plot.querySelector(".cartesianlayer");
+                        if (!grid) return false;
+
+                        plot.addEventListener("mousemove", function(e) {{
+                            const rect = grid.getBoundingClientRect();
+                            if (!rect || rect.height <= 0) return;
+                            const relY = (e.clientY - rect.top) / rect.height;
+                            if (relY < 0 || relY > 1) return;
+                            const priceAtCursor = yMax - relY * (yMax - yMin);
+                            if (badge && Number.isFinite(priceAtCursor)) {{
+                                badge.textContent = priceAtCursor.toFixed(4);
+                            }}
+                        }});
+                        return true;
+                    }}
+
+                    let tries = 0;
+                    const timer = setInterval(() => {{
+                        tries += 1;
+                        if (attachListener() || tries > 30) clearInterval(timer);
+                    }}, 200);
+                }})();
+                </script>
+                """,
+                height=34,
             )
 
             if not ev_table.empty:
