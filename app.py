@@ -1512,79 +1512,76 @@ def build_investing_style_price_chart(
     snapshots_dict: dict[str, pd.DataFrame],
     selected_date: str,
     compare_date: str | None = None,
-    only_filtered_comparison: bool = True,
+    lookback_days: int = 30,
     chart_style: str = "Candlestick + Remarks",
-    selected_actions: list[str] | None = None,
     show_remarks: bool = True,
 ) -> tuple[go.Figure, pd.DataFrame]:
     tk = str(ticker or "").strip().upper()
     sorted_dates = sorted(snapshots_dict.keys())
 
-    # If "Only Filtered Stock & Comparison Dates" is ON, use [compare_date, selected_date]
-    if only_filtered_comparison and compare_date is not None:
-        target_dates = [d for d in sorted_dates if compare_date <= d <= selected_date]
-        if not target_dates:
-            target_dates = [compare_date, selected_date]
-    else:
-        target_dates = [d for d in sorted_dates if d <= selected_date] or sorted_dates
+    if compare_date is None:
+        earlier_dates = [d for d in sorted_dates if d < selected_date]
+        compare_date = earlier_dates[-1] if earlier_dates else None
 
-    history_rows = []
-    prev_shares = None
+    def _get_stock_row(dt_str: str | None) -> tuple[float | None, float | None, float | None]:
+        if not dt_str or dt_str not in snapshots_dict:
+            return None, None, None
+        df_s = snapshots_dict[dt_str]
+        if df_s.empty or "Ticker" not in df_s.columns:
+            return None, None, None
+        sub = df_s[df_s["Ticker"].astype(str).str.strip().str.upper() == tk]
+        if sub.empty:
+            return None, None, None
+        r0 = sub.iloc[0]
+        sh = float(r0["Shares"]) if pd.notna(r0.get("Shares")) else None
+        pr = float(r0["Price"]) if pd.notna(r0.get("Price")) else None
+        wt = float(r0["Weight (%)"]) if pd.notna(r0.get("Weight (%)")) else None
+        return sh, pr, wt
 
-    for idx_d, dt_k in enumerate(target_dates):
-        snap_df = snapshots_dict.get(dt_k, pd.DataFrame())
-        sub = (
-            snap_df[snap_df["Ticker"].astype(str).str.strip().str.upper() == tk]
-            if not snap_df.empty and "Ticker" in snap_df.columns
-            else pd.DataFrame()
-        )
+    prev_shares, prev_price, prev_weight = _get_stock_row(compare_date)
+    curr_shares, curr_price, curr_weight = _get_stock_row(selected_date)
 
-        curr_shares = float(sub.iloc[0].get("Shares", 0.0)) if not sub.empty and pd.notna(sub.iloc[0].get("Shares")) else None
-        curr_price = float(sub.iloc[0].get("Price", 0.0)) if not sub.empty and pd.notna(sub.iloc[0].get("Price")) else None
-        curr_weight = float(sub.iloc[0].get("Weight (%)", 0.0)) if not sub.empty and pd.notna(sub.iloc[0].get("Weight (%)")) else None
-
-        if idx_d == 0 and only_filtered_comparison:
-            action = "📌 Base Date"
-            diff = 0.0
-        elif prev_shares is None and curr_shares is not None:
-            action = "🟢 New Buy"
-            diff = curr_shares
-        elif prev_shares is not None and curr_shares is None:
-            action = "🔴 Full Sell (Removed)"
-            diff = -prev_shares
-        elif prev_shares is not None and curr_shares is not None:
-            diff = curr_shares - prev_shares
-            if diff > 0:
-                action = "📈 Increase (Buy)"
-            elif diff < 0:
-                action = "📉 Decrease (Sell)"
-            else:
-                action = "➖ Unchanged"
+    if compare_date is None:
+        status_label = "📌 Selected Date Snapshot"
+        diff_shares = 0.0
+    elif prev_shares is None and curr_shares is not None:
+        status_label = "🟢 New Buy"
+        diff_shares = curr_shares
+    elif prev_shares is not None and curr_shares is None:
+        status_label = "🔴 Full Sell (Removed)"
+        diff_shares = -prev_shares
+    elif prev_shares is not None and curr_shares is not None:
+        diff_shares = curr_shares - prev_shares
+        if diff_shares > 0:
+            status_label = "📈 Increase (Buy)"
+        elif diff_shares < 0:
+            status_label = "📉 Decrease (Sell)"
         else:
-            action = "➖ Unchanged"
-            diff = 0.0
+            status_label = "➖ Unchanged"
+    else:
+        status_label = "⚪ Not Held in Both Dates"
+        diff_shares = 0.0
 
-        history_rows.append({
-            "Date": dt_k,
-            "Prev Shares": round(prev_shares, 2) if prev_shares is not None else None,
-            "Current Shares": round(curr_shares, 2) if curr_shares is not None else None,
-            "Shares Diff": round(diff, 2),
-            "Price": round(curr_price, 4) if curr_price is not None else None,
-            "Weight (%)": round(curr_weight, 2) if curr_weight is not None else None,
-            "Action": action,
-        })
+    status_df = pd.DataFrame([{
+        "Ticker": tk,
+        "Compare Date": compare_date or "-",
+        "Selected Date": selected_date,
+        "Status on Selected Date": status_label,
+        "Prev Shares": round(prev_shares, 2) if prev_shares is not None else 0.0,
+        "Current Shares": round(curr_shares, 2) if curr_shares is not None else 0.0,
+        "Shares Change": round(diff_shares, 2),
+        "Prev Price": round(prev_price, 4) if prev_price is not None else None,
+        "Current Price": round(curr_price, 4) if curr_price is not None else None,
+        "Current Weight (%)": round(curr_weight, 2) if curr_weight is not None else 0.0,
+    }])
 
-        if curr_shares is not None:
-            prev_shares = curr_shares
-
-    ev_df = pd.DataFrame(history_rows)
-
-    # Try Yahoo OHLC first; if unavailable (e.g., EUR cash/FX), build candles/line from ISWD Price
+    # Fetch OHLC candles up to selected_date
     ohlc_df = pd.DataFrame()
-    if yf is not None and tk and len(target_dates) >= 1:
+    if yf is not None and tk:
         try:
-            start_dt = (pd.to_datetime(target_dates[0]) - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
-            end_dt = (pd.to_datetime(target_dates[-1]) + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
+            base_start = pd.to_datetime(compare_date) if compare_date else pd.to_datetime(selected_date)
+            start_dt = (base_start - pd.Timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
+            end_dt = (pd.to_datetime(selected_date) + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
             hist = yf.Ticker(tk).history(start=start_dt, end=end_dt, interval="1d", auto_adjust=False)
             if hist is not None and not hist.empty and {"Open", "High", "Low", "Close"}.issubset(hist.columns):
                 tmp = hist.reset_index().copy()
@@ -1593,19 +1590,27 @@ def build_investing_style_price_chart(
                 for c in ["Open", "High", "Low", "Close"]:
                     tmp[c] = pd.to_numeric(tmp[c], errors="coerce")
                 tmp = tmp.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])
+                tmp = tmp[tmp["Date_str"] <= selected_date]
                 if not tmp.empty:
                     ohlc_df = tmp
         except Exception:
             ohlc_df = pd.DataFrame()
 
-    if ohlc_df.empty and not ev_df.empty and ev_df["Price"].notna().any():
-        fb = ev_df.dropna(subset=["Price"]).copy()
-        fb["Date_str"] = fb["Date"].astype(str)
-        fb["Close"] = pd.to_numeric(fb["Price"], errors="coerce")
-        fb["Open"] = fb["Close"].shift(1).fillna(fb["Close"])
-        fb["High"] = fb[["Open", "Close"]].max(axis=1)
-        fb["Low"] = fb[["Open", "Close"]].min(axis=1)
-        ohlc_df = fb[["Date_str", "Open", "High", "Low", "Close"]].copy()
+    # Fallback candles from snapshot Price if Yahoo has no data for ticker
+    if ohlc_df.empty:
+        fb_rows = []
+        if compare_date and prev_price is not None:
+            fb_rows.append({"Date_str": compare_date, "Close": prev_price})
+        if curr_price is not None:
+            fb_rows.append({"Date_str": selected_date, "Close": curr_price})
+        elif prev_price is not None:
+            fb_rows.append({"Date_str": selected_date, "Close": prev_price})
+        if fb_rows:
+            fb = pd.DataFrame(fb_rows)
+            fb["Open"] = fb["Close"].shift(1).fillna(fb["Close"])
+            fb["High"] = fb[["Open", "Close"]].max(axis=1)
+            fb["Low"] = fb[["Open", "Close"]].min(axis=1)
+            ohlc_df = fb[["Date_str", "Open", "High", "Low", "Close"]].copy()
 
     fig = go.Figure()
 
@@ -1618,7 +1623,7 @@ def build_investing_style_price_chart(
                     high=ohlc_df["High"],
                     low=ohlc_df["Low"],
                     close=ohlc_df["Close"],
-                    name=f"{tk} Price Candles",
+                    name=f"{tk} Price",
                     increasing_line_color="#16a34a",
                     increasing_fillcolor="#16a34a",
                     decreasing_line_color="#ef4444",
@@ -1632,145 +1637,139 @@ def build_investing_style_price_chart(
                     x=ohlc_df["Date_str"],
                     y=ohlc_df["Close"],
                     mode="lines+markers",
-                    name=f"{tk} Price",
-                    line=dict(color="#2563eb", width=2.2),
+                    name=f"{tk} Close Price",
+                    line=dict(color="#3b82f6", width=2.2),
                 )
             )
-
-    active_actions = set(selected_actions) if selected_actions else {
-        "🟢 New Buy",
-        "📈 Increase (Buy)",
-        "📉 Decrease (Sell)",
-        "🔴 Full Sell (Removed)",
-    }
 
     style_map = {
         "🟢 New Buy": {"color": "#10b981", "symbol": "triangle-up", "tag": "NEW BUY"},
-        "📈 Increase (Buy)": {"color": "#3b82f6", "symbol": "arrow-up", "tag": "BUY / INC"},
-        "📉 Decrease (Sell)": {"color": "#f97316", "symbol": "arrow-down", "tag": "SELL / DEC"},
+        "📈 Increase (Buy)": {"color": "#3b82f6", "symbol": "arrow-up", "tag": "INCREASE (BUY)"},
+        "📉 Decrease (Sell)": {"color": "#f97316", "symbol": "arrow-down", "tag": "DECREASE (SELL)"},
         "🔴 Full Sell (Removed)": {"color": "#ef4444", "symbol": "triangle-down", "tag": "FULL SELL"},
+        "➖ Unchanged": {"color": "#9ca3af", "symbol": "circle", "tag": "UNCHANGED"},
+        "📌 Selected Date Snapshot": {"color": "#38bdf8", "symbol": "diamond", "tag": "HOLDING"},
+        "⚪ Not Held in Both Dates": {"color": "#6b7280", "symbol": "x", "tag": "NOT HELD"},
     }
+    st_cfg = style_map.get(status_label, style_map["➖ Unchanged"])
 
-    events_only = ev_df[ev_df["Action"].isin(active_actions)].copy()
-
-    candle_dates = ohlc_df["Date_str"].tolist() if not ohlc_df.empty else []
-    low_map = dict(zip(ohlc_df["Date_str"], ohlc_df["Low"])) if not ohlc_df.empty else {}
-    high_map = dict(zip(ohlc_df["Date_str"], ohlc_df["High"])) if not ohlc_df.empty else {}
-    close_map = dict(zip(ohlc_df["Date_str"], ohlc_df["Close"])) if not ohlc_df.empty else {}
-
-    def _map_date(d_str: str) -> str:
-        if not candle_dates:
-            return d_str
-        if d_str in low_map:
-            return d_str
-        after = [d for d in candle_dates if d >= d_str]
-        if after:
-            return after[0]
-        before = [d for d in candle_dates if d <= d_str]
-        return before[-1] if before else d_str
-
-    y_vals = []
     if not ohlc_df.empty:
-        y_vals.extend(ohlc_df["Low"].dropna().tolist())
-        y_vals.extend(ohlc_df["High"].dropna().tolist())
-    if not ev_df.empty and ev_df["Price"].notna().any():
-        y_vals.extend(ev_df["Price"].dropna().tolist())
-    y_min = min(y_vals) if y_vals else 0.0
-    y_max = max(y_vals) if y_vals else 1.0
-    span = max(y_max - y_min, 0.01)
+        candle_dates = ohlc_df["Date_str"].tolist()
+        y_min = float(ohlc_df["Low"].min())
+        y_max = float(ohlc_df["High"].max())
+        span = max(y_max - y_min, 0.05)
 
-    for idx_ev, (_, r_ev) in enumerate(events_only.iterrows()):
-        act = r_ev["Action"]
-        if act not in style_map:
-            continue
-        st_cfg = style_map[act]
-        d_raw = str(r_ev["Date"])
-        d_plot = _map_date(d_raw)
+        def _resolve_candle_date(target_d: str | None) -> str | None:
+            if not target_d:
+                return None
+            if target_d in candle_dates:
+                return target_d
+            earlier = [d for d in candle_dates if d <= target_d]
+            return earlier[-1] if earlier else candle_dates[-1]
 
-        base_p = r_ev["Price"] if pd.notna(r_ev["Price"]) else close_map.get(d_plot)
-        if base_p is None or pd.isna(base_p):
-            continue
+        prev_s_txt = f"{prev_shares:,.0f}" if prev_shares is not None else "0"
+        curr_s_txt = f"{curr_shares:,.0f}" if curr_shares is not None else "0"
+        sign_txt = "+" if diff_shares > 0 else ""
 
-        is_sell = "Sell" in act
-        stagger = (idx_ev % 2) * 0.04 * span
-        if is_sell:
-            hi_p = high_map.get(d_plot, base_p)
-            marker_y = float(hi_p) + 0.03 * span + stagger
-            text_pos = "top center"
-        else:
-            lo_p = low_map.get(d_plot, base_p)
-            marker_y = float(lo_p) - 0.03 * span - stagger
-            text_pos = "bottom center"
+        # 1) Line & remark for compare_date (e.g., 2026-12-04)
+        comp_plot_d = _resolve_candle_date(compare_date)
+        if comp_plot_d and compare_date:
+            row_prev = ohlc_df[ohlc_df["Date_str"] == comp_plot_d].iloc[0]
+            comp_marker_y = float(row_prev["Low"]) - 0.04 * span
+            comp_color = "#f59e0b"
+            comp_remark = f"BASE [{compare_date}]: {prev_s_txt} sh"
 
-        prev_s = f"{float(r_ev['Prev Shares']):,.0f}" if pd.notna(r_ev["Prev Shares"]) else "0"
-        curr_s = f"{float(r_ev['Current Shares']):,.0f}" if pd.notna(r_ev["Current Shares"]) else "0"
-        diff_s = float(r_ev["Shares Diff"] or 0.0)
-        sign_s = "+" if diff_s > 0 else ""
-
-        # Exact filtered stock remark (e.g. BUY / INC 588,410 -> 644,494 (+56,084 sh) @ 2026-12-07)
-        remark_str = f"{st_cfg['tag']} {prev_s}->{curr_s} ({sign_s}{diff_s:,.0f} sh) [{d_raw}]"
-
-        fig.add_shape(
-            type="line",
-            x0=d_plot,
-            x1=d_plot,
-            y0=y_min - 0.06 * span,
-            y1=marker_y,
-            line=dict(color=st_cfg["color"], width=1.2, dash="dot"),
-        )
-
-        fig.add_trace(
-            go.Scatter(
-                x=[d_plot],
-                y=[marker_y],
-                mode="markers+text" if show_remarks else "markers",
-                name=act,
-                legendgroup=act,
-                showlegend=False,
-                text=[remark_str] if show_remarks else None,
-                textposition=text_pos,
-                textfont=dict(size=10, color=st_cfg["color"]),
-                marker=dict(
-                    symbol=st_cfg["symbol"],
-                    size=11,
-                    color=st_cfg["color"],
-                    line=dict(color="#ffffff", width=1),
-                ),
-                hovertemplate=(
-                    f"<b>{tk}</b> — {act}<br>"
-                    f"Date: {d_raw}<br>"
-                    f"Shares: {prev_s} → {curr_s} ({sign_s}{diff_s:,.2f})<br>"
-                    f"Price: {float(base_p):,.4f}<extra></extra>"
-                ),
+            fig.add_shape(
+                type="line",
+                x0=comp_plot_d,
+                x1=comp_plot_d,
+                y0=y_min - 0.08 * span,
+                y1=comp_marker_y,
+                line=dict(color=comp_color, width=1.4, dash="dash"),
             )
-        )
-
-    for act_name, st_cfg in style_map.items():
-        if act_name in active_actions:
             fig.add_trace(
                 go.Scatter(
-                    x=[None],
-                    y=[None],
-                    mode="markers",
-                    name=act_name,
-                    legendgroup=act_name,
-                    marker=dict(symbol=st_cfg["symbol"], size=10, color=st_cfg["color"]),
+                    x=[comp_plot_d],
+                    y=[comp_marker_y],
+                    mode="markers+text" if show_remarks else "markers",
+                    name=f"Compare Date ({compare_date})",
+                    text=[comp_remark] if show_remarks else None,
+                    textposition="bottom center",
+                    textfont=dict(size=10, color=comp_color),
+                    marker=dict(
+                        symbol="diamond",
+                        size=10,
+                        color=comp_color,
+                        line=dict(color="#ffffff", width=1),
+                    ),
+                    hovertemplate=(
+                        f"<b>{tk}</b> — Compare Date ({compare_date})<br>"
+                        f"Shares: {prev_s_txt}<extra></extra>"
+                    ),
                 )
             )
 
-    scope_label = f"{compare_date} → {selected_date}" if (only_filtered_comparison and compare_date) else f"Up to {selected_date}"
+        # 2) Moved line & remark specifically on selected_date (e.g., 2026-12-07)
+        sel_plot_d = _resolve_candle_date(selected_date)
+        if sel_plot_d:
+            row_curr = ohlc_df[ohlc_df["Date_str"] == sel_plot_d].iloc[0]
+            is_sell = "Sell" in status_label
+            if is_sell:
+                sel_marker_y = float(row_curr["High"]) + 0.04 * span
+                sel_text_pos = "top center"
+            else:
+                sel_marker_y = float(row_curr["Low"]) - 0.04 * span
+                sel_text_pos = "bottom center"
+
+            sel_remark = (
+                f"{st_cfg['tag']} [{selected_date}]: "
+                f"{prev_s_txt} -> {curr_s_txt} ({sign_txt}{diff_shares:,.0f} sh)"
+            )
+
+            fig.add_shape(
+                type="line",
+                x0=sel_plot_d,
+                x1=sel_plot_d,
+                y0=y_min - 0.08 * span,
+                y1=sel_marker_y,
+                line=dict(color=st_cfg["color"], width=1.6, dash="dot"),
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=[sel_plot_d],
+                    y=[sel_marker_y],
+                    mode="markers+text" if show_remarks else "markers",
+                    name=f"{status_label} ({selected_date})",
+                    text=[sel_remark] if show_remarks else None,
+                    textposition=sel_text_pos,
+                    textfont=dict(size=11, color=st_cfg["color"]),
+                    marker=dict(
+                        symbol=st_cfg["symbol"],
+                        size=12,
+                        color=st_cfg["color"],
+                        line=dict(color="#ffffff", width=1.2),
+                    ),
+                    hovertemplate=(
+                        f"<b>{tk}</b> — {status_label}<br>"
+                        f"Selected Date: {selected_date}<br>"
+                        f"Compare Date: {compare_date or 'N/A'}<br>"
+                        f"Shares: {prev_s_txt} -> {curr_s_txt} ({sign_txt}{diff_shares:,.2f})<extra></extra>"
+                    ),
+                )
+            )
+
     fig.update_layout(
-        title=f"{tk} — Investing.com Style Price Chart ({scope_label})",
+        title=f"{tk} — {status_label} on {selected_date} (vs {compare_date or 'N/A'})",
         xaxis_title="Date",
         yaxis_title="Price",
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
         hovermode="x unified",
         height=520,
-        margin=dict(t=60, b=50, l=50, r=40),
+        margin=dict(t=60, b=65, l=50, r=60),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
     )
-    return fig, events_only
+    return fig, status_df
     
 def _classify_trade_action(row: pd.Series) -> str:
     prev_shares = row.get("Shares_prev")
