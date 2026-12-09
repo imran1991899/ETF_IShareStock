@@ -9,7 +9,6 @@ import plotly.express as px
 import requests
 import streamlit as st
 import plotly.graph_objects as go
-import streamlit.components.v1 as components
 
 try:
     from bs4 import BeautifulSoup
@@ -1516,10 +1515,6 @@ def build_investing_style_price_chart(
     lookback_days: int = 30,
     chart_style: str = "Candlestick + Remarks",
     show_remarks: bool = True,
-    exact_prev_shares: float | None = None,
-    exact_curr_shares: float | None = None,
-    exact_diff_shares: float | None = None,
-    exact_action: str | None = None,
     **kwargs,
 ) -> tuple[go.Figure, pd.DataFrame]:
     tk = str(ticker or "").strip().upper()
@@ -1542,7 +1537,7 @@ def build_investing_style_price_chart(
         except Exception:
             return None
 
-    def _get_stock_summary(dt_str: str | None) -> tuple[float | None, float | None, float | None]:
+    def _get_stock_row(dt_str: str | None) -> tuple[float | None, float | None, float | None]:
         if not dt_str or dt_str not in snapshots_safe:
             return None, None, None
         df_s = snapshots_safe[dt_str]
@@ -1551,65 +1546,35 @@ def build_investing_style_price_chart(
         sub = df_s[df_s["Ticker"].astype(str).str.strip().str.upper() == tk]
         if sub.empty:
             return None, None, None
+        r0 = sub.iloc[0]
+        sh = _to_float_or_none(r0.get("Shares"))
+        pr = _to_float_or_none(r0.get("Price"))
+        wt = _to_float_or_none(r0.get("Weight (%)"))
+        return sh, pr, wt
 
-        sh_total = None
-        if "Shares" in sub.columns:
-            sh_series = pd.to_numeric(sub["Shares"], errors="coerce").dropna()
-            if not sh_series.empty:
-                sh_total = float(sh_series.sum())
+    prev_shares, prev_price, prev_weight = _get_stock_row(compare_date)
+    curr_shares, curr_price, curr_weight = _get_stock_row(selected_date)
 
-        pr_val = None
-        if "Price" in sub.columns:
-            pr_series = pd.to_numeric(sub["Price"], errors="coerce").dropna()
-            if not pr_series.empty:
-                pr_val = float(pr_series.iloc[0])
-
-        wt_total = None
-        if "Weight (%)" in sub.columns:
-            wt_series = pd.to_numeric(sub["Weight (%)"], errors="coerce").dropna()
-            if not wt_series.empty:
-                wt_total = float(wt_series.sum())
-
-        return sh_total, pr_val, wt_total
-
-    snap_prev_shares, prev_price, _ = _get_stock_summary(compare_date)
-    snap_curr_shares, curr_price, curr_weight = _get_stock_summary(selected_date)
-
-    prev_shares = _to_float_or_none(exact_prev_shares)
-    if prev_shares is None:
-        prev_shares = snap_prev_shares
-
-    curr_shares = _to_float_or_none(exact_curr_shares)
-    if curr_shares is None:
-        curr_shares = snap_curr_shares
-
-    if exact_diff_shares is not None and _to_float_or_none(exact_diff_shares) is not None:
-        diff_shares = float(_to_float_or_none(exact_diff_shares))
-    elif prev_shares is not None and curr_shares is not None:
-        diff_shares = curr_shares - prev_shares
-    elif prev_shares is None and curr_shares is not None:
-        diff_shares = curr_shares
-    elif prev_shares is not None and curr_shares is None:
-        diff_shares = -prev_shares
-    else:
-        diff_shares = 0.0
-
-    if exact_action and str(exact_action).strip():
-        status_label = str(exact_action).strip()
-    elif compare_date is None:
+    if compare_date is None:
         status_label = "📌 Selected Date Snapshot"
+        diff_shares = 0.0
     elif prev_shares is None and curr_shares is not None:
         status_label = "🟢 New Buy"
+        diff_shares = curr_shares
     elif prev_shares is not None and curr_shares is None:
         status_label = "🔴 Full Sell (Removed)"
-    elif diff_shares > 0:
-        status_label = "📈 Increase (Buy)"
-    elif diff_shares < 0:
-        status_label = "📉 Decrease (Sell)"
+        diff_shares = -prev_shares
     elif prev_shares is not None and curr_shares is not None:
-        status_label = "➖ Unchanged"
+        diff_shares = curr_shares - prev_shares
+        if diff_shares > 0:
+            status_label = "📈 Increase (Buy)"
+        elif diff_shares < 0:
+            status_label = "📉 Decrease (Sell)"
+        else:
+            status_label = "➖ Unchanged"
     else:
         status_label = "⚪ Not Held in Both Dates"
+        diff_shares = 0.0
 
     status_df = pd.DataFrame([{
         "Ticker": tk,
@@ -1822,7 +1787,7 @@ def build_investing_style_price_chart(
         yaxis_title="Price",
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
-        hovermode="x unified",
+        hovermode="closest",
         height=520,
         margin=dict(t=60, b=65, l=50, r=70),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
@@ -1847,6 +1812,7 @@ def build_investing_style_price_chart(
             showline=True,
             linecolor="#475569",
         ),
+        
     )
     return fig, status_df
     
@@ -2417,28 +2383,6 @@ with tab2:
                 key=f"chart_actions_{chosen_ticker}",
             )
 
-            m_row_df = merged[merged["Ticker"].astype(str).str.strip().str.upper() == chosen_ticker]
-            ex_prev = (
-                float(m_row_df["Shares_prev"].dropna().sum())
-                if not m_row_df.empty and "Shares_prev" in m_row_df.columns and m_row_df["Shares_prev"].notna().any()
-                else None
-            )
-            ex_curr = (
-                float(m_row_df["Shares_curr"].dropna().sum())
-                if not m_row_df.empty and "Shares_curr" in m_row_df.columns and m_row_df["Shares_curr"].notna().any()
-                else None
-            )
-            ex_diff = (
-                float(m_row_df["Shares Change"].dropna().sum())
-                if not m_row_df.empty and "Shares Change" in m_row_df.columns and m_row_df["Shares Change"].notna().any()
-                else None
-            )
-            ex_act = (
-                str(m_row_df.iloc[0]["Action (Purchase / Sell)"])
-                if not m_row_df.empty and pd.notna(m_row_df.iloc[0].get("Action (Purchase / Sell)"))
-                else None
-            )
-
             fig_price, ev_table = build_investing_style_price_chart(
                 ticker=chosen_ticker,
                 snapshots_dict=snapshots,
@@ -2448,73 +2392,8 @@ with tab2:
                 chart_style=price_chart_style,
                 selected_actions=chart_actions,
                 show_remarks=show_chart_labels,
-                exact_prev_shares=ex_prev,
-                exact_curr_shares=ex_curr,
-                exact_diff_shares=ex_diff,
-                exact_action=ex_act,
             )
-        st.plotly_chart(
-                fig_price,
-                use_container_width=True,
-                config={"displayModeBar": True, "scrollZoom": True},
-            )
-
-            price_candidates: list[float] = []
-            for dt_k in sorted(snapshots.keys()):
-                sub_p = snapshots[dt_k][snapshots[dt_k]["Ticker"].astype(str).str.strip().str.upper() == chosen_ticker]
-                if not sub_p.empty and "Price" in sub_p.columns:
-                    p_num = pd.to_numeric(sub_p["Price"], errors="coerce").dropna()
-                    if not p_num.empty:
-                        price_candidates.extend([float(x) for x in p_num.tolist() if float(x) > 0])
-
-            y_min_val = min(price_candidates) if price_candidates else 0.0
-            y_max_val = max(price_candidates) if price_candidates else 1.0
-            if y_max_val == y_min_val:
-                y_max_val = y_min_val + 0.01
-
-            components.html(
-                f"""
-                <div id="y-axis-price-tracker" style="font-family: sans-serif; font-size: 12px; color: #e2e8f0; display: flex; align-items: center; gap: 8px; padding: 2px 6px;">
-                    <span style="color: #94a3b8;">Y-Axis Cursor Price:</span>
-                    <span id="live-y-price" style="background: #1e293b; border: 1px solid #64748b; color: #f8fafc; padding: 2px 8px; border-radius: 4px; font-weight: 600;">--</span>
-                </div>
-                <script>
-                (function() {{
-                    const yMin = {y_min_val};
-                    const yMax = {y_max_val};
-                    const badge = document.getElementById("live-y-price");
-                    const parentDoc = window.parent.document;
-
-                    function attachListener() {{
-                        const plots = parentDoc.querySelectorAll(".js-plotly-plot");
-                        if (!plots || plots.length === 0) return false;
-                        const plot = plots[plots.length - 1];
-                        const grid = plot.querySelector(".gridlayer") || plot.querySelector(".cartesianlayer");
-                        if (!grid) return false;
-
-                        plot.addEventListener("mousemove", function(e) {{
-                            const rect = grid.getBoundingClientRect();
-                            if (!rect || rect.height <= 0) return;
-                            const relY = (e.clientY - rect.top) / rect.height;
-                            if (relY < 0 || relY > 1) return;
-                            const priceAtCursor = yMax - relY * (yMax - yMin);
-                            if (badge && Number.isFinite(priceAtCursor)) {{
-                                badge.textContent = priceAtCursor.toFixed(4);
-                            }}
-                        }});
-                        return true;
-                    }}
-
-                    let tries = 0;
-                    const timer = setInterval(() => {{
-                        tries += 1;
-                        if (attachListener() || tries > 30) clearInterval(timer);
-                    }}, 200);
-                }})();
-                </script>
-                """,
-                height=34,   
-            )
+            st.plotly_chart(fig_price, use_container_width=True)
 
             if not ev_table.empty:
                 st.dataframe(
@@ -2526,18 +2405,15 @@ with tab2:
 
             hist_rows = []
             for dt_k in sorted(snapshots.keys()):
-                sub = snapshots[dt_k][snapshots[dt_k]["Ticker"].astype(str).str.strip().str.upper() == chosen_ticker]
+                sub = snapshots[dt_k][snapshots[dt_k]["Ticker"].astype(str).str.upper() == chosen_ticker]
                 if not sub.empty:
                     r0 = sub.iloc[0]
-                    sh_sum = float(pd.to_numeric(sub["Shares"], errors="coerce").dropna().sum()) if "Shares" in sub.columns else 0.0
-                    mv_sum = float(pd.to_numeric(sub["Market Value"], errors="coerce").dropna().sum()) if "Market Value" in sub.columns else 0.0
-                    wt_sum = float(pd.to_numeric(sub["Weight (%)"], errors="coerce").dropna().sum()) if "Weight (%)" in sub.columns else 0.0
                     hist_rows.append({
                         "Date": dt_k,
-                        "Shares": round(sh_sum, 2),
-                        "Price": round(float(r0.get("Price", 0.0) or 0.0), 2),
-                        "Market Value": round(mv_sum, 2),
-                        "Weight (%)": round(wt_sum, 2),
+                        "Shares": round(float(r0.get("Shares", 0.0)), 2),
+                        "Price": round(float(r0.get("Price", 0.0)), 2),
+                        "Market Value": round(float(r0.get("Market Value", 0.0)), 2),
+                        "Weight (%)": round(float(r0.get("Weight (%)", 0.0)), 2),
                     })
             if hist_rows:
                 tk_df = pd.DataFrame(hist_rows)
@@ -2559,7 +2435,7 @@ with tab2:
                     fig_tk.update_traces(hovertemplate="%{y:,.2f}")
                     fig_tk.update_layout(yaxis_tickformat=",.2f")
                     st.plotly_chart(fig_tk, use_container_width=True)
-                    
+
 with tab3:
     st.subheader(f"Market Cap / Position Value Table ({selected_date})")
     mcap_df = filtered.copy()
