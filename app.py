@@ -1510,22 +1510,43 @@ def _fetch_ohlc_for_chart(ticker: str, start_date: str, end_date: str, fallback_
 def build_investing_style_price_chart(
     ticker: str,
     snapshots_dict: dict[str, pd.DataFrame],
+    selected_date: str,
+    compare_date: str | None = None,
+    only_filtered_comparison: bool = True,
     chart_style: str = "Candlestick + Remarks",
     selected_actions: list[str] | None = None,
     show_remarks: bool = True,
 ) -> tuple[go.Figure, pd.DataFrame]:
+    tk = str(ticker or "").strip().upper()
     sorted_dates = sorted(snapshots_dict.keys())
+
+    # If "Only Filtered Stock & Comparison Dates" is ON, use [compare_date, selected_date]
+    if only_filtered_comparison and compare_date is not None:
+        target_dates = [d for d in sorted_dates if compare_date <= d <= selected_date]
+        if not target_dates:
+            target_dates = [compare_date, selected_date]
+    else:
+        target_dates = [d for d in sorted_dates if d <= selected_date] or sorted_dates
+
     history_rows = []
     prev_shares = None
 
-    for dt_k in sorted_dates:
-        snap_df = snapshots_dict[dt_k]
-        sub = snap_df[snap_df["Ticker"].astype(str).str.upper() == ticker.upper()]
-        curr_shares = float(sub.iloc[0].get("Shares", 0.0)) if not sub.empty else None
-        curr_price = float(sub.iloc[0].get("Price", 0.0)) if not sub.empty else None
-        curr_weight = float(sub.iloc[0].get("Weight (%)", 0.0)) if not sub.empty else None
+    for idx_d, dt_k in enumerate(target_dates):
+        snap_df = snapshots_dict.get(dt_k, pd.DataFrame())
+        sub = (
+            snap_df[snap_df["Ticker"].astype(str).str.strip().str.upper() == tk]
+            if not snap_df.empty and "Ticker" in snap_df.columns
+            else pd.DataFrame()
+        )
 
-        if prev_shares is None and curr_shares is not None:
+        curr_shares = float(sub.iloc[0].get("Shares", 0.0)) if not sub.empty and pd.notna(sub.iloc[0].get("Shares")) else None
+        curr_price = float(sub.iloc[0].get("Price", 0.0)) if not sub.empty and pd.notna(sub.iloc[0].get("Price")) else None
+        curr_weight = float(sub.iloc[0].get("Weight (%)", 0.0)) if not sub.empty and pd.notna(sub.iloc[0].get("Weight (%)")) else None
+
+        if idx_d == 0 and only_filtered_comparison:
+            action = "📌 Base Date"
+            diff = 0.0
+        elif prev_shares is None and curr_shares is not None:
             action = "🟢 New Buy"
             diff = curr_shares
         elif prev_shares is not None and curr_shares is None:
@@ -1545,10 +1566,11 @@ def build_investing_style_price_chart(
 
         history_rows.append({
             "Date": dt_k,
-            "Shares": curr_shares,
-            "Shares_Diff": round(diff, 2) if diff is not None else 0.0,
-            "Price": curr_price,
-            "Weight (%)": curr_weight,
+            "Prev Shares": round(prev_shares, 2) if prev_shares is not None else None,
+            "Current Shares": round(curr_shares, 2) if curr_shares is not None else None,
+            "Shares Diff": round(diff, 2),
+            "Price": round(curr_price, 4) if curr_price is not None else None,
+            "Weight (%)": round(curr_weight, 2) if curr_weight is not None else None,
             "Action": action,
         })
 
@@ -1556,12 +1578,34 @@ def build_investing_style_price_chart(
             prev_shares = curr_shares
 
     ev_df = pd.DataFrame(history_rows)
-    ohlc_df = _fetch_ohlc_for_chart(
-        ticker=ticker,
-        start_date=sorted_dates[0],
-        end_date=sorted_dates[-1],
-        fallback_df=ev_df.dropna(subset=["Price"]),
-    )
+
+    # Try Yahoo OHLC first; if unavailable (e.g., EUR cash/FX), build candles/line from ISWD Price
+    ohlc_df = pd.DataFrame()
+    if yf is not None and tk and len(target_dates) >= 1:
+        try:
+            start_dt = (pd.to_datetime(target_dates[0]) - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
+            end_dt = (pd.to_datetime(target_dates[-1]) + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
+            hist = yf.Ticker(tk).history(start=start_dt, end=end_dt, interval="1d", auto_adjust=False)
+            if hist is not None and not hist.empty and {"Open", "High", "Low", "Close"}.issubset(hist.columns):
+                tmp = hist.reset_index().copy()
+                dt_col = "Date" if "Date" in tmp.columns else tmp.columns[0]
+                tmp["Date_str"] = pd.to_datetime(tmp[dt_col]).dt.tz_localize(None).dt.strftime("%Y-%m-%d")
+                for c in ["Open", "High", "Low", "Close"]:
+                    tmp[c] = pd.to_numeric(tmp[c], errors="coerce")
+                tmp = tmp.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])
+                if not tmp.empty:
+                    ohlc_df = tmp
+        except Exception:
+            ohlc_df = pd.DataFrame()
+
+    if ohlc_df.empty and not ev_df.empty and ev_df["Price"].notna().any():
+        fb = ev_df.dropna(subset=["Price"]).copy()
+        fb["Date_str"] = fb["Date"].astype(str)
+        fb["Close"] = pd.to_numeric(fb["Price"], errors="coerce")
+        fb["Open"] = fb["Close"].shift(1).fillna(fb["Close"])
+        fb["High"] = fb[["Open", "Close"]].max(axis=1)
+        fb["Low"] = fb[["Open", "Close"]].min(axis=1)
+        ohlc_df = fb[["Date_str", "Open", "High", "Low", "Close"]].copy()
 
     fig = go.Figure()
 
@@ -1574,12 +1618,12 @@ def build_investing_style_price_chart(
                     high=ohlc_df["High"],
                     low=ohlc_df["Low"],
                     close=ohlc_df["Close"],
-                    name=f"{ticker} Candles",
+                    name=f"{tk} Price Candles",
                     increasing_line_color="#16a34a",
                     increasing_fillcolor="#16a34a",
                     decreasing_line_color="#ef4444",
                     decreasing_fillcolor="#ef4444",
-                    whiskerwidth=0.4,
+                    whiskerwidth=0.35,
                 )
             )
         if "Price Line" in chart_style or "Close Line" in chart_style:
@@ -1587,32 +1631,11 @@ def build_investing_style_price_chart(
                 go.Scatter(
                     x=ohlc_df["Date_str"],
                     y=ohlc_df["Close"],
-                    mode="lines",
-                    name=f"{ticker} Close Price",
-                    line=dict(color="#1d4ed8", width=2),
+                    mode="lines+markers",
+                    name=f"{tk} Price",
+                    line=dict(color="#2563eb", width=2.2),
                 )
             )
-
-    candle_dates = ohlc_df["Date_str"].tolist() if not ohlc_df.empty else ev_df["Date"].tolist()
-    low_by_date = (
-        dict(zip(ohlc_df["Date_str"], ohlc_df["Low"]))
-        if not ohlc_df.empty
-        else dict(zip(ev_df["Date"], ev_df["Price"]))
-    )
-    high_by_date = (
-        dict(zip(ohlc_df["Date_str"], ohlc_df["High"]))
-        if not ohlc_df.empty
-        else dict(zip(ev_df["Date"], ev_df["Price"]))
-    )
-
-    def _snap_to_date(target_d: str) -> str:
-        if target_d in low_by_date:
-            return target_d
-        later = [d for d in candle_dates if d >= target_d]
-        if later:
-            return later[0]
-        earlier = [d for d in candle_dates if d <= target_d]
-        return earlier[-1] if earlier else target_d
 
     active_actions = set(selected_actions) if selected_actions else {
         "🟢 New Buy",
@@ -1622,51 +1645,90 @@ def build_investing_style_price_chart(
     }
 
     style_map = {
-        "🟢 New Buy": {"color": "#059669", "symbol": "triangle-up", "tag": "NEW BUY"},
-        "📈 Increase (Buy)": {"color": "#2563eb", "symbol": "arrow-up", "tag": "BUY / INC"},
-        "📉 Decrease (Sell)": {"color": "#ea580c", "symbol": "arrow-down", "tag": "SELL / DEC"},
-        "🔴 Full Sell (Removed)": {"color": "#dc2626", "symbol": "triangle-down", "tag": "FULL SELL"},
+        "🟢 New Buy": {"color": "#10b981", "symbol": "triangle-up", "tag": "NEW BUY"},
+        "📈 Increase (Buy)": {"color": "#3b82f6", "symbol": "arrow-up", "tag": "BUY / INC"},
+        "📉 Decrease (Sell)": {"color": "#f97316", "symbol": "arrow-down", "tag": "SELL / DEC"},
+        "🔴 Full Sell (Removed)": {"color": "#ef4444", "symbol": "triangle-down", "tag": "FULL SELL"},
     }
 
     events_only = ev_df[ev_df["Action"].isin(active_actions)].copy()
-    y_min_val = float(ohlc_df["Low"].min()) if not ohlc_df.empty else 0.0
 
-    for _, r_ev in events_only.iterrows():
+    candle_dates = ohlc_df["Date_str"].tolist() if not ohlc_df.empty else []
+    low_map = dict(zip(ohlc_df["Date_str"], ohlc_df["Low"])) if not ohlc_df.empty else {}
+    high_map = dict(zip(ohlc_df["Date_str"], ohlc_df["High"])) if not ohlc_df.empty else {}
+    close_map = dict(zip(ohlc_df["Date_str"], ohlc_df["Close"])) if not ohlc_df.empty else {}
+
+    def _map_date(d_str: str) -> str:
+        if not candle_dates:
+            return d_str
+        if d_str in low_map:
+            return d_str
+        after = [d for d in candle_dates if d >= d_str]
+        if after:
+            return after[0]
+        before = [d for d in candle_dates if d <= d_str]
+        return before[-1] if before else d_str
+
+    y_vals = []
+    if not ohlc_df.empty:
+        y_vals.extend(ohlc_df["Low"].dropna().tolist())
+        y_vals.extend(ohlc_df["High"].dropna().tolist())
+    if not ev_df.empty and ev_df["Price"].notna().any():
+        y_vals.extend(ev_df["Price"].dropna().tolist())
+    y_min = min(y_vals) if y_vals else 0.0
+    y_max = max(y_vals) if y_vals else 1.0
+    span = max(y_max - y_min, 0.01)
+
+    for idx_ev, (_, r_ev) in enumerate(events_only.iterrows()):
         act = r_ev["Action"]
         if act not in style_map:
             continue
         st_cfg = style_map[act]
-        mapped_d = _snap_to_date(str(r_ev["Date"]))
-        low_p = low_by_date.get(mapped_d)
-        high_p = high_by_date.get(mapped_d)
-        if low_p is None or pd.isna(low_p):
+        d_raw = str(r_ev["Date"])
+        d_plot = _map_date(d_raw)
+
+        base_p = r_ev["Price"] if pd.notna(r_ev["Price"]) else close_map.get(d_plot)
+        if base_p is None or pd.isna(base_p):
             continue
 
         is_sell = "Sell" in act
-        marker_y = float(high_p) * 1.015 if is_sell else float(low_p) * 0.985
-        diff_val = float(r_ev["Shares_Diff"] or 0.0)
-        sign_str = "+" if diff_val > 0 else ""
-        remark_text = f"{st_cfg['tag']} {sign_str}{diff_val:,.0f} sh ({r_ev['Date']})"
+        stagger = (idx_ev % 2) * 0.04 * span
+        if is_sell:
+            hi_p = high_map.get(d_plot, base_p)
+            marker_y = float(hi_p) + 0.03 * span + stagger
+            text_pos = "top center"
+        else:
+            lo_p = low_map.get(d_plot, base_p)
+            marker_y = float(lo_p) - 0.03 * span - stagger
+            text_pos = "bottom center"
+
+        prev_s = f"{float(r_ev['Prev Shares']):,.0f}" if pd.notna(r_ev["Prev Shares"]) else "0"
+        curr_s = f"{float(r_ev['Current Shares']):,.0f}" if pd.notna(r_ev["Current Shares"]) else "0"
+        diff_s = float(r_ev["Shares Diff"] or 0.0)
+        sign_s = "+" if diff_s > 0 else ""
+
+        # Exact filtered stock remark (e.g. BUY / INC 588,410 -> 644,494 (+56,084 sh) @ 2026-12-07)
+        remark_str = f"{st_cfg['tag']} {prev_s}->{curr_s} ({sign_s}{diff_s:,.0f} sh) [{d_raw}]"
 
         fig.add_shape(
             type="line",
-            x0=mapped_d,
-            x1=mapped_d,
-            y0=y_min_val * 0.97,
+            x0=d_plot,
+            x1=d_plot,
+            y0=y_min - 0.06 * span,
             y1=marker_y,
             line=dict(color=st_cfg["color"], width=1.2, dash="dot"),
         )
 
         fig.add_trace(
             go.Scatter(
-                x=[mapped_d],
+                x=[d_plot],
                 y=[marker_y],
                 mode="markers+text" if show_remarks else "markers",
                 name=act,
                 legendgroup=act,
                 showlegend=False,
-                text=[remark_text] if show_remarks else None,
-                textposition="top center" if is_sell else "bottom center",
+                text=[remark_str] if show_remarks else None,
+                textposition=text_pos,
                 textfont=dict(size=10, color=st_cfg["color"]),
                 marker=dict(
                     symbol=st_cfg["symbol"],
@@ -1675,10 +1737,10 @@ def build_investing_style_price_chart(
                     line=dict(color="#ffffff", width=1),
                 ),
                 hovertemplate=(
-                    f"<b>{ticker}</b> — {act}<br>"
-                    f"ISWD Date: {r_ev['Date']}<br>"
-                    f"Shares Diff: {sign_str}{diff_val:,.2f}<br>"
-                    f"Current Shares: {r_ev['Shares'] if pd.notna(r_ev['Shares']) else 0:,.2f}<extra></extra>"
+                    f"<b>{tk}</b> — {act}<br>"
+                    f"Date: {d_raw}<br>"
+                    f"Shares: {prev_s} → {curr_s} ({sign_s}{diff_s:,.2f})<br>"
+                    f"Price: {float(base_p):,.4f}<extra></extra>"
                 ),
             )
         )
@@ -1696,14 +1758,16 @@ def build_investing_style_price_chart(
                 )
             )
 
+    scope_label = f"{compare_date} → {selected_date}" if (only_filtered_comparison and compare_date) else f"Up to {selected_date}"
     fig.update_layout(
-        title=f"{ticker} — Investing.com Style Price Chart + ISWD Buy / Sell Remarks",
+        title=f"{tk} — Investing.com Style Price Chart ({scope_label})",
         xaxis_title="Date",
         yaxis_title="Price",
         xaxis_rangeslider_visible=False,
-        template="plotly_white",
+        template="plotly_dark",
         hovermode="x unified",
-        height=540,
+        height=520,
+        margin=dict(t=60, b=50, l=50, r=40),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
     )
     return fig, events_only
@@ -2207,9 +2271,8 @@ with tab2:
         )
 
         st.divider()
-        st.subheader("Price Graph & Shares Trend (Linked to 'Search Stock Ticker or Name in Changes')")
+        st.subheader("Price Graph (Filtered Stock Only)")
 
-        # Collect tickers across all snapshots so full-sell / search matches work seamlessly
         all_snapshot_tickers = sorted({
             str(t).strip().upper()
             for df_s in snapshots.values()
@@ -2239,24 +2302,24 @@ with tab2:
         )
 
         if chart_candidates:
-            if search_q and matched_search_tickers:
-                st.caption(
-                    f"Matched from **Search Stock Ticker or Name in Changes** (`{search_q}`): "
-                    f"{', '.join(matched_search_tickers[:10])}"
-                )
-
-            c_pick, c_style, c_rem = st.columns([2, 2, 1])
+            c_pick, c_scope, c_style, c_rem = st.columns([2, 2, 2, 1])
             with c_pick:
                 chosen_ticker = st.selectbox(
-                    "Stock for Price Graph",
+                    "Filtered Stock",
                     chart_candidates,
                     index=0,
-                    key=f"price_chart_ticker_{search_q}",
+                    key=f"filtered_stock_pick_{search_q}",
+                )
+            with c_scope:
+                only_comp_window = st.checkbox(
+                    f"Only {compare_date} → {selected_date}" if compare_date else "Only Selected Date",
+                    value=True,
+                    key=f"only_comp_window_{chosen_ticker}",
                 )
             with c_style:
                 price_chart_style = st.selectbox(
-                    "Price Chart Type",
-                    ["Candlestick + Remarks", "Price Line + Remarks", "Candlestick + Close Line"],
+                    "Price Chart Style",
+                    ["Price Line + Remarks", "Candlestick + Remarks", "Candlestick + Close Line"],
                     index=0,
                     key=f"price_chart_style_{chosen_ticker}",
                 )
@@ -2264,13 +2327,13 @@ with tab2:
                 st.write("")
                 st.write("")
                 show_chart_labels = st.checkbox(
-                    "Show Text Remarks",
+                    "Remarks",
                     value=True,
                     key=f"show_remarks_{chosen_ticker}",
                 )
 
             chart_actions = st.multiselect(
-                "ISWD Remarks to Display on Price Graph",
+                "Show Remarks For",
                 ["🟢 New Buy", "📈 Increase (Buy)", "📉 Decrease (Sell)", "🔴 Full Sell (Removed)"],
                 default=["🟢 New Buy", "📈 Increase (Buy)", "📉 Decrease (Sell)", "🔴 Full Sell (Removed)"],
                 key=f"chart_actions_{chosen_ticker}",
@@ -2279,6 +2342,9 @@ with tab2:
             fig_price, ev_table = build_investing_style_price_chart(
                 ticker=chosen_ticker,
                 snapshots_dict=snapshots,
+                selected_date=selected_date,
+                compare_date=compare_date,
+                only_filtered_comparison=only_comp_window,
                 chart_style=price_chart_style,
                 selected_actions=chart_actions,
                 show_remarks=show_chart_labels,
