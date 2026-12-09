@@ -1515,10 +1515,6 @@ def build_investing_style_price_chart(
     lookback_days: int = 30,
     chart_style: str = "Candlestick + Remarks",
     show_remarks: bool = True,
-    exact_prev_shares: float | None = None,
-    exact_curr_shares: float | None = None,
-    exact_diff_shares: float | None = None,
-    exact_action: str | None = None,
     **kwargs,
 ) -> tuple[go.Figure, pd.DataFrame]:
     tk = str(ticker or "").strip().upper()
@@ -1541,7 +1537,7 @@ def build_investing_style_price_chart(
         except Exception:
             return None
 
-    def _get_stock_summary(dt_str: str | None) -> tuple[float | None, float | None, float | None]:
+    def _get_stock_row(dt_str: str | None) -> tuple[float | None, float | None, float | None]:
         if not dt_str or dt_str not in snapshots_safe:
             return None, None, None
         df_s = snapshots_safe[dt_str]
@@ -1550,65 +1546,35 @@ def build_investing_style_price_chart(
         sub = df_s[df_s["Ticker"].astype(str).str.strip().str.upper() == tk]
         if sub.empty:
             return None, None, None
+        r0 = sub.iloc[0]
+        sh = _to_float_or_none(r0.get("Shares"))
+        pr = _to_float_or_none(r0.get("Price"))
+        wt = _to_float_or_none(r0.get("Weight (%)"))
+        return sh, pr, wt
 
-        sh_total = None
-        if "Shares" in sub.columns:
-            sh_series = pd.to_numeric(sub["Shares"], errors="coerce").dropna()
-            if not sh_series.empty:
-                sh_total = float(sh_series.sum())
+    prev_shares, prev_price, prev_weight = _get_stock_row(compare_date)
+    curr_shares, curr_price, curr_weight = _get_stock_row(selected_date)
 
-        pr_val = None
-        if "Price" in sub.columns:
-            pr_series = pd.to_numeric(sub["Price"], errors="coerce").dropna()
-            if not pr_series.empty:
-                pr_val = float(pr_series.iloc[0])
-
-        wt_total = None
-        if "Weight (%)" in sub.columns:
-            wt_series = pd.to_numeric(sub["Weight (%)"], errors="coerce").dropna()
-            if not wt_series.empty:
-                wt_total = float(wt_series.sum())
-
-        return sh_total, pr_val, wt_total
-
-    snap_prev_shares, prev_price, _ = _get_stock_summary(compare_date)
-    snap_curr_shares, curr_price, curr_weight = _get_stock_summary(selected_date)
-
-    prev_shares = _to_float_or_none(exact_prev_shares)
-    if prev_shares is None:
-        prev_shares = snap_prev_shares
-
-    curr_shares = _to_float_or_none(exact_curr_shares)
-    if curr_shares is None:
-        curr_shares = snap_curr_shares
-
-    if exact_diff_shares is not None and _to_float_or_none(exact_diff_shares) is not None:
-        diff_shares = float(_to_float_or_none(exact_diff_shares))
-    elif prev_shares is not None and curr_shares is not None:
-        diff_shares = curr_shares - prev_shares
-    elif prev_shares is None and curr_shares is not None:
-        diff_shares = curr_shares
-    elif prev_shares is not None and curr_shares is None:
-        diff_shares = -prev_shares
-    else:
-        diff_shares = 0.0
-
-    if exact_action and str(exact_action).strip():
-        status_label = str(exact_action).strip()
-    elif compare_date is None:
+    if compare_date is None:
         status_label = "📌 Selected Date Snapshot"
+        diff_shares = 0.0
     elif prev_shares is None and curr_shares is not None:
         status_label = "🟢 New Buy"
+        diff_shares = curr_shares
     elif prev_shares is not None and curr_shares is None:
         status_label = "🔴 Full Sell (Removed)"
-    elif diff_shares > 0:
-        status_label = "📈 Increase (Buy)"
-    elif diff_shares < 0:
-        status_label = "📉 Decrease (Sell)"
+        diff_shares = -prev_shares
     elif prev_shares is not None and curr_shares is not None:
-        status_label = "➖ Unchanged"
+        diff_shares = curr_shares - prev_shares
+        if diff_shares > 0:
+            status_label = "📈 Increase (Buy)"
+        elif diff_shares < 0:
+            status_label = "📉 Decrease (Sell)"
+        else:
+            status_label = "➖ Unchanged"
     else:
         status_label = "⚪ Not Held in Both Dates"
+        diff_shares = 0.0
 
     status_df = pd.DataFrame([{
         "Ticker": tk,
@@ -1846,45 +1812,9 @@ def build_investing_style_price_chart(
             showline=True,
             linecolor="#475569",
         ),
+        
     )
     return fig, status_df
-
-
-m_row_df = merged[merged["Ticker"].astype(str).str.strip().str.upper() == chosen_ticker]
-ex_prev = (
-    float(m_row_df.iloc[0]["Shares_prev"])
-    if not m_row_df.empty and pd.notna(m_row_df.iloc[0].get("Shares_prev"))
-    else None
-)
-ex_curr = (
-    float(m_row_df.iloc[0]["Shares_curr"])
-    if not m_row_df.empty and pd.notna(m_row_df.iloc[0].get("Shares_curr"))
-    else None
-)
-ex_diff = (
-    float(m_row_df.iloc[0]["Shares Change"])
-    if not m_row_df.empty and pd.notna(m_row_df.iloc[0].get("Shares Change"))
-    else None
-)
-ex_act = (
-    str(m_row_df.iloc[0]["Action (Purchase / Sell)"])
-    if not m_row_df.empty and pd.notna(m_row_df.iloc[0].get("Action (Purchase / Sell)"))
-    else None
-)
-
-fig_price, status_table = build_investing_style_price_chart(
-    ticker=chosen_ticker,
-    snapshots_dict=snapshots,
-    selected_date=selected_date,
-    compare_date=compare_date,
-    lookback_days=int(chart_lookback),
-    chart_style=price_chart_style,
-    show_remarks=show_chart_labels,
-    exact_prev_shares=ex_prev,
-    exact_curr_shares=ex_curr,
-    exact_diff_shares=ex_diff,
-    exact_action=ex_act,
-)
     
 def _classify_trade_action(row: pd.Series) -> str:
     prev_shares = row.get("Shares_prev")
