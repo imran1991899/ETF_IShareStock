@@ -1515,27 +1515,41 @@ def build_investing_style_price_chart(
     lookback_days: int = 30,
     chart_style: str = "Candlestick + Remarks",
     show_remarks: bool = True,
+    **kwargs,
 ) -> tuple[go.Figure, pd.DataFrame]:
     tk = str(ticker or "").strip().upper()
-    sorted_dates = sorted(snapshots_dict.keys())
+    snapshots_safe = snapshots_dict if isinstance(snapshots_dict, dict) else {}
+    sorted_dates = sorted(snapshots_safe.keys())
 
-    if compare_date is None:
+    if not selected_date and sorted_dates:
+        selected_date = sorted_dates[-1]
+
+    if compare_date is None and selected_date:
         earlier_dates = [d for d in sorted_dates if d < selected_date]
         compare_date = earlier_dates[-1] if earlier_dates else None
 
+    def _to_float_or_none(val) -> float | None:
+        if val is None or pd.isna(val):
+            return None
+        try:
+            f_val = float(val)
+            return None if (pd.isna(f_val) or f_val in (float("inf"), float("-inf"))) else f_val
+        except Exception:
+            return None
+
     def _get_stock_row(dt_str: str | None) -> tuple[float | None, float | None, float | None]:
-        if not dt_str or dt_str not in snapshots_dict:
+        if not dt_str or dt_str not in snapshots_safe:
             return None, None, None
-        df_s = snapshots_dict[dt_str]
-        if df_s.empty or "Ticker" not in df_s.columns:
+        df_s = snapshots_safe[dt_str]
+        if df_s is None or df_s.empty or "Ticker" not in df_s.columns:
             return None, None, None
         sub = df_s[df_s["Ticker"].astype(str).str.strip().str.upper() == tk]
         if sub.empty:
             return None, None, None
         r0 = sub.iloc[0]
-        sh = float(r0["Shares"]) if pd.notna(r0.get("Shares")) else None
-        pr = float(r0["Price"]) if pd.notna(r0.get("Price")) else None
-        wt = float(r0["Weight (%)"]) if pd.notna(r0.get("Weight (%)")) else None
+        sh = _to_float_or_none(r0.get("Shares"))
+        pr = _to_float_or_none(r0.get("Price"))
+        wt = _to_float_or_none(r0.get("Weight (%)"))
         return sh, pr, wt
 
     prev_shares, prev_price, prev_weight = _get_stock_row(compare_date)
@@ -1565,7 +1579,7 @@ def build_investing_style_price_chart(
     status_df = pd.DataFrame([{
         "Ticker": tk,
         "Compare Date": compare_date or "-",
-        "Selected Date": selected_date,
+        "Selected Date": selected_date or "-",
         "Status on Selected Date": status_label,
         "Prev Shares": round(prev_shares, 2) if prev_shares is not None else 0.0,
         "Current Shares": round(curr_shares, 2) if curr_shares is not None else 0.0,
@@ -1575,47 +1589,57 @@ def build_investing_style_price_chart(
         "Current Weight (%)": round(curr_weight, 2) if curr_weight is not None else 0.0,
     }])
 
-    # Fetch OHLC candles up to selected_date
     ohlc_df = pd.DataFrame()
-    if yf is not None and tk:
+    if yf is not None and tk and selected_date:
         try:
-            base_start = pd.to_datetime(compare_date) if compare_date else pd.to_datetime(selected_date)
-            start_dt = (base_start - pd.Timedelta(days=int(lookback_days))).strftime("%Y-%m-%d")
-            end_dt = (pd.to_datetime(selected_date) + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
-            hist = yf.Ticker(tk).history(start=start_dt, end=end_dt, interval="1d", auto_adjust=False)
-            if hist is not None and not hist.empty and {"Open", "High", "Low", "Close"}.issubset(hist.columns):
-                tmp = hist.reset_index().copy()
-                dt_col = "Date" if "Date" in tmp.columns else tmp.columns[0]
-                tmp["Date_str"] = pd.to_datetime(tmp[dt_col]).dt.tz_localize(None).dt.strftime("%Y-%m-%d")
-                for c in ["Open", "High", "Low", "Close"]:
-                    tmp[c] = pd.to_numeric(tmp[c], errors="coerce")
-                tmp = tmp.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])
-                tmp = tmp[tmp["Date_str"] <= selected_date]
-                if not tmp.empty:
-                    ohlc_df = tmp
+            base_start = pd.to_datetime(compare_date or selected_date, errors="coerce")
+            end_dt_parsed = pd.to_datetime(selected_date, errors="coerce")
+            if pd.notna(base_start) and pd.notna(end_dt_parsed):
+                start_str = (base_start - pd.Timedelta(days=int(lookback_days or 30))).strftime("%Y-%m-%d")
+                end_str = (end_dt_parsed + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
+                hist = yf.Ticker(tk).history(start=start_str, end=end_str, interval="1d", auto_adjust=False)
+                if hist is not None and not hist.empty and {"Open", "High", "Low", "Close"}.issubset(hist.columns):
+                    tmp = hist.reset_index().copy()
+                    dt_col = "Date" if "Date" in tmp.columns else tmp.columns[0]
+                    dt_series = pd.to_datetime(tmp[dt_col], errors="coerce")
+                    try:
+                        dt_series = dt_series.dt.tz_localize(None)
+                    except TypeError:
+                        try:
+                            dt_series = dt_series.dt.tz_convert(None)
+                        except Exception:
+                            pass
+                    tmp["Date_str"] = dt_series.dt.strftime("%Y-%m-%d")
+                    for c in ["Open", "High", "Low", "Close"]:
+                        tmp[c] = pd.to_numeric(tmp[c], errors="coerce")
+                    tmp = tmp.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])
+                    tmp = tmp[tmp["Date_str"] <= str(selected_date)]
+                    if not tmp.empty:
+                        ohlc_df = tmp
         except Exception:
             ohlc_df = pd.DataFrame()
 
-    # Fallback candles from snapshot Price if Yahoo has no data for ticker
     if ohlc_df.empty:
         fb_rows = []
         if compare_date and prev_price is not None:
-            fb_rows.append({"Date_str": compare_date, "Close": prev_price})
-        if curr_price is not None:
-            fb_rows.append({"Date_str": selected_date, "Close": curr_price})
-        elif prev_price is not None:
-            fb_rows.append({"Date_str": selected_date, "Close": prev_price})
+            fb_rows.append({"Date_str": str(compare_date), "Close": float(prev_price)})
+        if selected_date and curr_price is not None:
+            fb_rows.append({"Date_str": str(selected_date), "Close": float(curr_price)})
+        elif selected_date and prev_price is not None:
+            fb_rows.append({"Date_str": str(selected_date), "Close": float(prev_price)})
         if fb_rows:
             fb = pd.DataFrame(fb_rows)
+            fb["Close"] = pd.to_numeric(fb["Close"], errors="coerce")
             fb["Open"] = fb["Close"].shift(1).fillna(fb["Close"])
             fb["High"] = fb[["Open", "Close"]].max(axis=1)
             fb["Low"] = fb[["Open", "Close"]].min(axis=1)
-            ohlc_df = fb[["Date_str", "Open", "High", "Low", "Close"]].copy()
+            ohlc_df = fb.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])[["Date_str", "Open", "High", "Low", "Close"]].copy()
 
     fig = go.Figure()
+    style_str = str(chart_style or "Candlestick + Remarks")
 
     if not ohlc_df.empty:
-        if "Candlestick" in chart_style:
+        if "Candlestick" in style_str:
             fig.add_trace(
                 go.Candlestick(
                     x=ohlc_df["Date_str"],
@@ -1631,7 +1655,7 @@ def build_investing_style_price_chart(
                     whiskerwidth=0.35,
                 )
             )
-        if "Price Line" in chart_style or "Close Line" in chart_style:
+        if "Price Line" in style_str or "Close Line" in style_str:
             fig.add_trace(
                 go.Scatter(
                     x=ohlc_df["Date_str"],
@@ -1662,16 +1686,16 @@ def build_investing_style_price_chart(
         def _resolve_candle_date(target_d: str | None) -> str | None:
             if not target_d:
                 return None
-            if target_d in candle_dates:
-                return target_d
-            earlier = [d for d in candle_dates if d <= target_d]
+            t_s = str(target_d)
+            if t_s in candle_dates:
+                return t_s
+            earlier = [d for d in candle_dates if d <= t_s]
             return earlier[-1] if earlier else candle_dates[-1]
 
         prev_s_txt = f"{prev_shares:,.0f}" if prev_shares is not None else "0"
         curr_s_txt = f"{curr_shares:,.0f}" if curr_shares is not None else "0"
         sign_txt = "+" if diff_shares > 0 else ""
 
-        # 1) Line & remark for compare_date (e.g., 2026-12-04)
         comp_plot_d = _resolve_candle_date(compare_date)
         if comp_plot_d and compare_date:
             row_prev = ohlc_df[ohlc_df["Date_str"] == comp_plot_d].iloc[0]
@@ -1709,7 +1733,6 @@ def build_investing_style_price_chart(
                 )
             )
 
-        # 2) Moved line & remark specifically on selected_date (e.g., 2026-12-07)
         sel_plot_d = _resolve_candle_date(selected_date)
         if sel_plot_d:
             row_curr = ohlc_df[ohlc_df["Date_str"] == sel_plot_d].iloc[0]
