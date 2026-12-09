@@ -2513,8 +2513,7 @@ with tab2:
                 }})();
                 </script>
                 """,
-                height=34,
-                
+                height=34,   
             )
 
             if not ev_table.empty:
