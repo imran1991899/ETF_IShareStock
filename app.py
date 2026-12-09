@@ -1821,7 +1821,7 @@ def build_investing_style_price_chart(
         yaxis_title="Price",
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
-        hovermode="closest",
+        hovermode="x unified",
         height=520,
         margin=dict(t=60, b=65, l=50, r=70),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
