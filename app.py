@@ -2453,7 +2453,7 @@ with tab2:
                 exact_diff_shares=ex_diff,
                 exact_action=ex_act,
             )
-st.plotly_chart(
+        st.plotly_chart(
                 fig_price,
                 use_container_width=True,
                 config={"displayModeBar": True, "scrollZoom": True},
@@ -2514,6 +2514,7 @@ st.plotly_chart(
                 </script>
                 """,
                 height=34,
+                
             )
 
             if not ev_table.empty:
