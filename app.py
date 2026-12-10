@@ -2728,6 +2728,24 @@ with st.sidebar:
 
 df_curr = snapshots[selected_date].copy()
 
+# Default Location filter. Add more countries here later, e.g. ["United States", "Japan", "Malaysia"].
+DEFAULT_LOCATION_FILTER = ["United States"]
+
+# Watchlist indicator columns, most important first -> least important last. Re-order / edit this list to change the table.
+WATCHLIST_INDICATOR_PRIORITY = [
+    "Moving Averages (Trend & Crossover)",
+    "Debt / Equity",
+    "Return on Equity (ROE)",
+    "Volume & VWAP (Institutional)",
+    "Price-to-Earnings (P/E) & PEG",
+    "MACD (12,26,9)",
+    "Liquidity Ratios",
+    "RSI (14)",
+    "Relative Volume (RVOL)",
+    "ATR (14)",
+    "Average Volume",
+]
+
 with st.sidebar:
     st.divider()
     st.header("Filters")
@@ -2735,7 +2753,11 @@ with st.sidebar:
     sel_sectors = st.multiselect("Sector", sectors, default=sectors)
 
     locations = sorted(df_curr["Location"].dropna().unique()) if "Location" in df_curr.columns else []
-    sel_locations = st.multiselect("Location", locations, default=locations)
+    _wanted_loc = {str(x).strip().upper() for x in DEFAULT_LOCATION_FILTER}
+    if "UNITED STATES" in _wanted_loc:
+        _wanted_loc |= {"USA", "US"}
+    default_locations = [loc_v for loc_v in locations if str(loc_v).strip().upper() in _wanted_loc] or locations
+    sel_locations = st.multiselect("Location", locations, default=default_locations)
 
     all_tk_names: dict[str, str] = {}
     for _dt_k in snapshots:
@@ -2832,7 +2854,7 @@ with tab_watchlist:
     st.caption(
         "Menilai pegangan saham mengikut Stock Health, Tier Watchlist, Debt/Equity, ROE, P/E & PEG, Liquidity Ratios, "
         "Pemegang Saham Terbesar, Fail Form 4 SEC (OpenInsider), Saiz Pasaran, Status Split, Zon Harga Beli (Entry), "
-        "Hutang/Tunai, dan Nisbah EV/EBIT serta Net Debt/EBITDAX. "
+        "dan Hutang/Tunai. "
         "Disertakan juga Average Volume, RVOL, ATR, Moving Averages, RSI, MACD serta Volume & VWAP (turut dikira dalam Stock Health)."
     )
 
@@ -3050,7 +3072,16 @@ with tab_watchlist:
                 styler = styler.map(_color_insider, subset=["Status Fail Form 4 SEC (Jualan Insider)"])
             return styler
 
-        wl_view = wl_view.copy()
+        wl_view = wl_view.drop(
+            columns=["Tier Watchlist", "Nisbah Hutang (D/E)", "EV/EBIT", "Net Debt/EBITDAX (Adjusted)"],
+            errors="ignore",
+        ).copy()
+        _prio_cols = [c_p for c_p in WATCHLIST_INDICATOR_PRIORITY if c_p in wl_view.columns]
+        if _prio_cols:
+            _all_cols = list(wl_view.columns)
+            _first_pos = min(_all_cols.index(c_p) for c_p in _prio_cols)
+            _other_cols = [c_o for c_o in _all_cols if c_o not in _prio_cols]
+            wl_view = wl_view[_other_cols[:_first_pos] + _prio_cols + _other_cols[_first_pos:]]
         iswd_ev_map = _compute_iswd_event_summary(
             snapshots, selected_date, {x_it["Ticker"]: x_it["Name"] for x_it in target_items}
         )
