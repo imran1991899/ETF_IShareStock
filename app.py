@@ -1897,6 +1897,57 @@ def _fetch_ohlc_for_chart(ticker: str, start_date: str, end_date: str, fallback_
     return ohlc.sort_values("Date_str").reset_index(drop=True)
 
 
+def _render_plotly_with_cursor_price(fig: go.Figure, height: int = 520) -> None:
+    """Show a Plotly figure and print the price under the mouse on the right-hand y-axis."""
+    try:
+        import streamlit.components.v1 as components
+
+        post_js = r"""
+(function () {
+  var gd = document.getElementById('{plot_id}');
+  var tag = document.createElement('div');
+  tag.style.cssText = 'position:fixed;display:none;pointer-events:none;z-index:9999;background:#f8fafc;color:#0f172a;font:600 12px Arial,sans-serif;padding:2px 7px;border-radius:3px;box-shadow:0 1px 4px rgba(0,0,0,.5);';
+  var hl = document.createElement('div');
+  hl.style.cssText = 'position:fixed;display:none;pointer-events:none;z-index:9998;height:0;border-top:1px dashed #94a3b8;';
+  document.body.appendChild(hl);
+  document.body.appendChild(tag);
+  function hide() { tag.style.display = 'none'; hl.style.display = 'none'; }
+  gd.addEventListener('mousemove', function (e) {
+    var fl = gd._fullLayout;
+    if (!fl || !fl.xaxis || !fl.yaxis) { return; }
+    var xa = fl.xaxis, ya = fl.yaxis, r = gd.getBoundingClientRect();
+    var px = e.clientX - r.left, py = e.clientY - r.top;
+    var top = ya._offset, bottom = ya._offset + ya._length;
+    var left = xa._offset, right = xa._offset + xa._length;
+    if (px < left || px > right || py < top || py > bottom) { hide(); return; }
+    var rg = ya.range;
+    var val = rg[1] - ((py - top) / ya._length) * (rg[1] - rg[0]);
+    tag.textContent = val.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    tag.style.display = 'block';
+    tag.style.left = (r.left + right + 2) + 'px';
+    tag.style.top = (e.clientY - tag.offsetHeight / 2) + 'px';
+    hl.style.display = 'block';
+    hl.style.left = (r.left + left) + 'px';
+    hl.style.width = (right - left) + 'px';
+    hl.style.top = e.clientY + 'px';
+  });
+  gd.addEventListener('mouseleave', hide);
+})();
+"""
+        html_out = fig.to_html(
+            include_plotlyjs="cdn",
+            full_html=True,
+            config={"displaylogo": False, "scrollZoom": True, "modeBarButtonsToRemove": ["select2d", "lasso2d"]},
+            post_script=post_js,
+            default_height=f"{height}px",
+            default_width="100%",
+        )
+        html_out = html_out.replace("<head>", "<head><style>html,body{margin:0;padding:0;background:#111111;}</style>", 1)
+        components.html(html_out, height=height + 6, scrolling=False)
+    except Exception:
+        st.plotly_chart(fig, use_container_width=True)
+
+
 def build_investing_style_price_chart(
     ticker: str,
     snapshots_dict: dict[str, pd.DataFrame],
@@ -2071,6 +2122,17 @@ def build_investing_style_price_chart(
     fig = go.Figure()
     style_str = str(chart_style or "Candlestick + Remarks")
 
+    # Colours / names used for every buy-sell event drawn on the graph
+    style_map = {
+        "🟢 New Buy": {"color": "#22c55e", "tag": "New stock"},
+        "📈 Increase (Buy)": {"color": "#22d3ee", "tag": "Increase (buy)"},
+        "📉 Decrease (Sell)": {"color": "#ef4444", "tag": "Decrease (sell)"},
+        "🔴 Full Sell (Removed)": {"color": "#ec4899", "tag": "Full sell (remove)"},
+    }
+    plot_events = [e_p for e_p in events if e_p["label"] in style_map]
+
+    y_lo = None
+    y_hi = None
     if not ohlc_df.empty:
         if "Candlestick" in style_str:
             fig.add_trace(
@@ -2096,25 +2158,20 @@ def build_investing_style_price_chart(
                     mode="lines+markers",
                     name=f"{tk} Close Price",
                     line=dict(color="#3b82f6", width=2.2),
+                    marker=dict(size=5, color="#3b82f6"),
+                    hovertemplate="%{x}<br>Close: %{y:,.2f}<extra></extra>",
                 )
             )
 
-    style_map = {
-        "🟢 New Buy": {"color": "#10b981", "symbol": "triangle-up", "tag": "NEW BUY"},
-        "📈 Increase (Buy)": {"color": "#3b82f6", "symbol": "arrow-up", "tag": "INCREASE (BUY)"},
-        "📉 Decrease (Sell)": {"color": "#f97316", "symbol": "arrow-down", "tag": "DECREASE (SELL)"},
-        "🔴 Full Sell (Removed)": {"color": "#ef4444", "symbol": "triangle-down", "tag": "FULL SELL"},
-        "➖ Unchanged": {"color": "#9ca3af", "symbol": "circle", "tag": "UNCHANGED"},
-        "📌 Selected Date Snapshot": {"color": "#38bdf8", "symbol": "diamond", "tag": "HOLDING"},
-        "⚪ Not Held in Both Dates": {"color": "#6b7280", "symbol": "x", "tag": "NOT HELD"},
-    }
-
-    if not ohlc_df.empty:
         candle_dates = ohlc_df["Date_str"].tolist()
-        y_min = float(ohlc_df["Low"].min())
-        y_max = float(ohlc_df["High"].max())
-        span = max(y_max - y_min, 0.05)
-        axis_floor = y_min - 0.08 * span
+        if "Candlestick" in style_str:
+            p_lo, p_hi = float(ohlc_df["Low"].min()), float(ohlc_df["High"].max())
+        else:
+            p_lo, p_hi = float(ohlc_df["Close"].min()), float(ohlc_df["Close"].max())
+        span = max(p_hi - p_lo, 0.05)
+        # extra room above / below so the remark text of each event is not cut off
+        y_lo = p_lo - (0.22 if plot_events else 0.08) * span
+        y_hi = p_hi + (0.45 if plot_events else 0.08) * span
 
         def _resolve_candle_row(target_d: str | None) -> pd.Series:
             t_s = str(target_d)
@@ -2124,116 +2181,93 @@ def build_investing_style_price_chart(
             pick_d = earlier[-1] if earlier else candle_dates[0]
             return ohlc_df[ohlc_df["Date_str"] == pick_d].iloc[0]
 
-        if compare_date:
-            prev_s_txt = f"{prev_shares:,.0f}" if prev_shares is not None else "0"
-            row_prev = _resolve_candle_row(compare_date)
-            comp_marker_y = float(row_prev["Low"]) - 0.04 * span
-            comp_color = "#f59e0b"
-            comp_remark = f"BASE [{compare_date}]: {prev_s_txt} sh"
+        # One diamond marker ON the price line + a coloured vertical line + a text remark for every event date
+        by_label: dict[str, dict] = {}
+        for k_e, ev in enumerate(plot_events):
+            cfg_e = style_map[ev["label"]]
+            row_c = _resolve_candle_row(ev["date"])
+            x_m = str(row_c["Date_str"])
+            y_m = float(row_c["Close"])
+            is_sell_e = "Sell" in ev["label"]
+
+            ev_price = ev["c_pr"] if ev["c_pr"] is not None else (ev["p_pr"] if ev["p_pr"] is not None else y_m)
+            p_txt = f"{ev['p_sh']:,.0f}" if ev["p_sh"] is not None else "0"
+            c_txt = f"{ev['c_sh']:,.0f}" if ev["c_sh"] is not None else "0"
+            sign_e = "+" if ev["diff"] > 0 else ""
+            traded_txt = f"{abs(ev['diff']):,.0f}"
 
             fig.add_shape(
                 type="line",
-                x0=str(compare_date),
-                x1=str(compare_date),
-                y0=axis_floor,
-                y1=comp_marker_y,
-                line=dict(color=comp_color, width=1.4, dash="dash"),
+                x0=x_m,
+                x1=x_m,
+                y0=y_lo,
+                y1=y_m,
+                line=dict(color=cfg_e["color"], width=1.8),
+                layer="below",
             )
+
+            if show_remarks:
+                stagger_px = (k_e % 3) * 46
+                fig.add_annotation(
+                    x=x_m,
+                    y=y_m,
+                    text=(
+                        f"{cfg_e['tag']}<br>"
+                        f"total : {traded_txt} stock<br>"
+                        f"price : {ev_price:,.2f}"
+                    ),
+                    showarrow=False,
+                    xanchor="left",
+                    yanchor="bottom" if is_sell_e else "top",
+                    xshift=8,
+                    yshift=(12 + stagger_px) if is_sell_e else -(12 + stagger_px),
+                    align="left",
+                    font=dict(size=11, color="#d1d5db"),
+                )
+
+            grp = by_label.setdefault(ev["label"], {"x": [], "y": [], "hover": []})
+            grp["x"].append(x_m)
+            grp["y"].append(y_m)
+            grp["hover"].append(
+                f"<b>{tk}</b> — {cfg_e['tag']}<br>"
+                f"Date: {ev['date']}<br>"
+                f"Compared With: {ev['from']}<br>"
+                f"Shares: {p_txt} -> {c_txt} ({sign_e}{ev['diff']:,.2f})<br>"
+                f"Traded: {traded_txt} stock<br>"
+                f"Price: {ev_price:,.2f}"
+            )
+
+        for lbl_e, grp in by_label.items():
+            cfg_e = style_map[lbl_e]
             fig.add_trace(
                 go.Scatter(
-                    x=[str(compare_date)],
-                    y=[comp_marker_y],
-                    mode="markers+text" if show_remarks else "markers",
-                    name=f"Compare Date ({compare_date})",
-                    text=[comp_remark] if show_remarks else None,
-                    textposition="bottom center",
-                    textfont=dict(size=10, color=comp_color),
+                    x=grp["x"],
+                    y=grp["y"],
+                    mode="markers",
+                    name=f"{cfg_e['tag']} ({len(grp['x'])})",
+                    showlegend=False,
                     marker=dict(
                         symbol="diamond",
-                        size=10,
-                        color=comp_color,
-                        line=dict(color="#ffffff", width=1),
-                    ),
-                    hovertemplate=(
-                        f"<b>{tk}</b> — Compare Date ({compare_date})<br>"
-                        f"Shares: {prev_s_txt}<extra></extra>"
-                    ),
-                )
-            )
-
-        # One legend entry per event type, one marker + vertical line per event date
-        by_label: dict[str, list[tuple[int, dict]]] = {}
-        for k_e, ev in enumerate(events):
-            by_label.setdefault(ev["label"], []).append((k_e, ev))
-
-        for lbl_e, items_e in by_label.items():
-            cfg_e = style_map.get(lbl_e, style_map["➖ Unchanged"])
-            xs_e, ys_e, txt_e, hov_e, pos_e = [], [], [], [], []
-            for k_e, ev in items_e:
-                row_c = _resolve_candle_row(ev["date"])
-                is_sell_e = "Sell" in lbl_e
-                stagger = (k_e % 3) * 0.05 * span
-                if is_sell_e:
-                    y_m = float(row_c["High"]) + 0.04 * span + stagger
-                    pos_e.append("top center")
-                else:
-                    y_m = float(row_c["Low"]) - 0.04 * span - stagger
-                    pos_e.append("bottom center")
-
-                p_txt = f"{ev['p_sh']:,.0f}" if ev["p_sh"] is not None else "0"
-                c_txt = f"{ev['c_sh']:,.0f}" if ev["c_sh"] is not None else "0"
-                sign_e = "+" if ev["diff"] > 0 else ""
-                xs_e.append(ev["date"])
-                ys_e.append(y_m)
-                txt_e.append(f"{cfg_e['tag']} [{ev['date']}]<br>{p_txt} -> {c_txt} ({sign_e}{ev['diff']:,.0f} sh)")
-                hov_e.append(
-                    f"<b>{tk}</b> — {lbl_e}<br>"
-                    f"Event Date: {ev['date']}<br>"
-                    f"Compared With: {ev['from']}<br>"
-                    f"Shares: {p_txt} -> {c_txt} ({sign_e}{ev['diff']:,.2f})"
-                )
-                fig.add_shape(
-                    type="line",
-                    x0=ev["date"],
-                    x1=ev["date"],
-                    y0=axis_floor,
-                    y1=y_m,
-                    line=dict(color=cfg_e["color"], width=1.6, dash="dot"),
-                )
-
-            fig.add_trace(
-                go.Scatter(
-                    x=xs_e,
-                    y=ys_e,
-                    mode="markers+text" if show_remarks else "markers",
-                    name=f"{lbl_e} ({len(items_e)})",
-                    text=txt_e if show_remarks else None,
-                    textposition=pos_e,
-                    textfont=dict(size=10, color=cfg_e["color"]),
-                    marker=dict(
-                        symbol=cfg_e["symbol"],
                         size=12,
                         color=cfg_e["color"],
-                        line=dict(color="#ffffff", width=1.2),
+                        line=dict(color="#facc15", width=2),
                     ),
-                    hovertext=hov_e,
+                    hovertext=grp["hover"],
                     hoverinfo="text",
                 )
             )
 
     n_trade_events = sum(1 for e in events if e["label"] in trade_actions)
     fig.update_layout(
-        title=(
-            f"{tk} — {n_trade_events} Buy/Sell event(s) | {base_s or sel_s} → {sel_s} | Overall: {status_label}"
-        ),
-        xaxis_title="Date",
+        title=f"{tk} — {n_trade_events} Buy/Sell event(s) | {base_s or sel_s} → {sel_s}",
+        xaxis_title=None,
         yaxis_title="Price",
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
         hovermode="closest",
         height=520,
-        margin=dict(t=60, b=65, l=50, r=70),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(t=60, b=65, l=30, r=80),
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0),
         xaxis=dict(
             showspikes=True,
             spikemode="across",
@@ -2249,16 +2283,14 @@ def build_investing_style_price_chart(
                 else None
             ),
         ),
+        # Price axis on the RIGHT side; the live price under the mouse is drawn on it by
+        # _render_plotly_with_cursor_price() below.
         yaxis=dict(
-            showspikes=True,
-            spikemode="across",
-            spikesnap="cursor",
-            spikedash="dash",
-            spikecolor="#94a3b8",
-            spikethickness=1,
+            side="right",
             tickformat=",.2f",
             showline=True,
             linecolor="#475569",
+            range=[y_lo, y_hi] if y_lo is not None else None,
         ),
     )
     return fig, status_df
@@ -3039,7 +3071,7 @@ with tab2:
                 selected_actions=chart_actions,
                 show_remarks=show_chart_labels,
             )
-            st.plotly_chart(fig_price, use_container_width=True)
+            _render_plotly_with_cursor_price(fig_price, height=520)
 
             if not ev_table.empty:
                 st.dataframe(
