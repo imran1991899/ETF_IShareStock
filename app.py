@@ -1897,6 +1897,97 @@ def _fetch_ohlc_for_chart(ticker: str, start_date: str, end_date: str, fallback_
     return ohlc.sort_values("Date_str").reset_index(drop=True)
 
 
+_YAHOO_EXCHANGE_SUFFIX = [
+    ("PARIS", ".PA"), ("LONDON", ".L"), ("XETRA", ".DE"), ("FRANKFURT", ".DE"), ("DEUTSCHE", ".DE"),
+    ("TOKYO", ".T"), ("HONG KONG", ".HK"), ("TORONTO", ".TO"), ("AUSTRALIA", ".AX"), ("SWISS", ".SW"),
+    ("AMSTERDAM", ".AS"), ("MILAN", ".MI"), ("ITALIAN", ".MI"), ("MADRID", ".MC"), ("BOLSA", ".MC"),
+    ("STOCKHOLM", ".ST"), ("COPENHAGEN", ".CO"), ("OSLO", ".OL"), ("HELSINKI", ".HE"), ("BRUSSELS", ".BR"),
+    ("VIENNA", ".VI"), ("LISBON", ".LS"), ("DUBLIN", ".IR"), ("IRISH", ".IR"), ("KOREA", ".KS"),
+    ("TAIWAN", ".TW"), ("SINGAPORE", ".SI"), ("TEL AVIV", ".TA"), ("NEW ZEALAND", ".NZ"),
+    ("JOHANNESBURG", ".JO"), ("SAO PAULO", ".SA"), ("MEXICO", ".MX"),
+]
+_YAHOO_COUNTRY_SUFFIX = [
+    ("FRANCE", ".PA"), ("UNITED KINGDOM", ".L"), ("GERMANY", ".DE"), ("JAPAN", ".T"), ("HONG KONG", ".HK"),
+    ("CANADA", ".TO"), ("AUSTRALIA", ".AX"), ("SWITZERLAND", ".SW"), ("NETHERLANDS", ".AS"), ("ITALY", ".MI"),
+    ("SPAIN", ".MC"), ("SWEDEN", ".ST"), ("DENMARK", ".CO"), ("NORWAY", ".OL"), ("FINLAND", ".HE"),
+    ("BELGIUM", ".BR"), ("AUSTRIA", ".VI"), ("PORTUGAL", ".LS"), ("IRELAND", ".IR"), ("KOREA", ".KS"),
+    ("TAIWAN", ".TW"), ("SINGAPORE", ".SI"), ("ISRAEL", ".TA"), ("NEW ZEALAND", ".NZ"),
+    ("SOUTH AFRICA", ".JO"), ("BRAZIL", ".SA"), ("MEXICO", ".MX"), ("INDIA", ".NS"),
+]
+_YAHOO_CURRENCY_SUFFIX = {
+    "EUR": [".PA", ".DE", ".AS", ".MI", ".MC", ".BR", ".HE", ".VI", ".LS", ".IR"], "GBP": [".L"], "CHF": [".SW"],
+    "JPY": [".T"], "HKD": [".HK"], "CAD": [".TO", ".V"], "AUD": [".AX"], "SEK": [".ST"], "DKK": [".CO"],
+    "NOK": [".OL"], "KRW": [".KS"], "TWD": [".TW"], "SGD": [".SI"], "ILS": [".TA"], "NZD": [".NZ"],
+    "ZAR": [".JO"], "BRL": [".SA"], "MXN": [".MX"], "INR": [".NS"],
+}
+
+
+def _yahoo_suffix_hints(exchange: str, location: str, currency: str) -> list[str]:
+    out: list[str] = []
+    ex_u, lo_u, cu_u = str(exchange or "").upper(), str(location or "").upper(), str(currency or "").upper()
+    for kw, suf in _YAHOO_EXCHANGE_SUFFIX:
+        if kw in ex_u and suf not in out:
+            out.append(suf)
+    for kw, suf in _YAHOO_COUNTRY_SUFFIX:
+        if kw in lo_u and suf not in out:
+            out.append(suf)
+    for suf in _YAHOO_CURRENCY_SUFFIX.get(cu_u.strip(), []):
+        if suf not in out:
+            out.append(suf)
+    return out
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _resolve_yahoo_symbol(tk: str, ref_price: float, ref_date: str, hints: tuple, us_first: bool) -> tuple[str, float | None]:
+    """Return (yahoo_symbol, relative price difference) for the candidate closest to the ISWD price on ref_date."""
+    if yf is None or not tk or not ref_price or ref_price <= 0:
+        return "", None
+    bases = []
+    for b in (tk, tk.replace(".", "-").replace(" ", "-")):
+        if b and b not in bases:
+            bases.append(b)
+    suffixed = [b + s for s in hints for b in bases]
+    plain = list(bases)
+    generic = [b + s for s in (".PA", ".L", ".DE", ".T", ".TO", ".AX", ".SW", ".AS", ".MI", ".MC", ".ST", ".HK") for b in bases[:1]]
+    cands: list[str] = []
+    for sym in (plain + suffixed if us_first else suffixed + plain) + generic:
+        if sym not in cands:
+            cands.append(sym)
+
+    ref_ts = pd.to_datetime(ref_date, errors="coerce")
+    if pd.isna(ref_ts):
+        return "", None
+    best_sym, best_diff = "", None
+    for sym in cands[:14]:
+        try:
+            h = yf.Ticker(sym).history(
+                start=(ref_ts - pd.Timedelta(days=10)).strftime("%Y-%m-%d"),
+                end=(ref_ts + pd.Timedelta(days=4)).strftime("%Y-%m-%d"),
+                interval="1d",
+                auto_adjust=False,
+            )
+            if h is None or h.empty or "Close" not in h.columns:
+                continue
+            idx = pd.DatetimeIndex(h.index)
+            try:
+                idx = idx.tz_localize(None)
+            except TypeError:
+                idx = idx.tz_convert(None)
+            closes = pd.Series(pd.to_numeric(h["Close"], errors="coerce").values, index=idx).dropna()
+            if closes.empty:
+                continue
+            upto = closes[closes.index <= ref_ts + pd.Timedelta(days=1)]
+            close_v = float(upto.iloc[-1]) if not upto.empty else float(closes.iloc[0])
+            diff = abs(close_v / float(ref_price) - 1.0)
+            if best_diff is None or diff < best_diff:
+                best_sym, best_diff = sym, diff
+            if diff <= 0.06:
+                break
+        except Exception:
+            continue
+    return best_sym, best_diff
+
+
 def _render_plotly_with_cursor_price(fig: go.Figure, height: int = 520) -> None:
     """Show a Plotly figure and print the price under the mouse on the right-hand y-axis."""
     try:
@@ -1983,6 +2074,7 @@ def build_investing_style_price_chart(
     show_remarks: bool = True,
     only_filtered_comparison: bool = True,
     selected_actions: list[str] | None = None,
+    name_filter: str | None = None,
     **kwargs,
 ) -> tuple[go.Figure, pd.DataFrame]:
     tk = str(ticker or "").strip().upper()
@@ -2007,13 +2099,24 @@ def build_investing_style_price_chart(
         except Exception:
             return None
 
+    name_key = re.sub(r"\s+", " ", str(name_filter or "")).strip().upper()
+
+    def _rows_for_stock(df_s: pd.DataFrame) -> pd.DataFrame:
+        """Rows of this ticker; if several companies share the ticker, only the chosen company."""
+        sub_t = df_s[df_s["Ticker"].astype(str).str.strip().str.upper() == tk]
+        if sub_t.empty or not name_key or "Name" not in sub_t.columns:
+            return sub_t
+        nm = sub_t["Name"].astype(str).str.replace(r"\s+", " ", regex=True).str.strip().str.upper()
+        keep = nm.apply(lambda s_n: bool(s_n) and (s_n == name_key or s_n in name_key or name_key in s_n))
+        return sub_t[keep]
+
     def _get_stock_row(dt_str: str | None) -> tuple[float | None, float | None, float | None]:
         if not dt_str or dt_str not in snapshots_safe:
             return None, None, None
         df_s = snapshots_safe[dt_str]
         if df_s is None or df_s.empty or "Ticker" not in df_s.columns:
             return None, None, None
-        sub = df_s[df_s["Ticker"].astype(str).str.strip().str.upper() == tk]
+        sub = _rows_for_stock(df_s)
         if sub.empty:
             return None, None, None
         r0 = sub.iloc[0]
@@ -2057,12 +2160,46 @@ def build_investing_style_price_chart(
         window_start_dt.strftime("%Y-%m-%d") if window_start_dt is not None else str(compare_date or selected_date)
     )
 
+    # The ISWD ticker alone is not enough for Yahoo (e.g. "SU" = Suncor on Yahoo but Schneider Electric = "SU.PA").
+    # Pick the Yahoo symbol whose price matches the ISWD snapshot price of the chosen company.
+    yahoo_sym = tk
+    price_source_note = ""
+    cur_txt = ""
+    meta_row = None
+    meta_date = None
+    for d_m in [str(selected_date)] + [d_x for d_x in reversed(sorted_dates) if d_x != str(selected_date)]:
+        df_m = snapshots_safe.get(d_m)
+        if df_m is None or df_m.empty or "Ticker" not in df_m.columns:
+            continue
+        sub_m = _rows_for_stock(df_m)
+        if not sub_m.empty:
+            meta_row, meta_date = sub_m.iloc[0], d_m
+            break
+    if meta_row is not None:
+        cur_txt = str(meta_row.get("Market Currency", meta_row.get("Currency", "")) or "").strip()
+        if cur_txt.lower() == "nan":
+            cur_txt = ""
+        ref_price = _to_float_or_none(meta_row.get("Price"))
+        if yf is not None and ref_price and ref_price > 0:
+            ex_txt = str(meta_row.get("Exchange", "") or "")
+            lo_txt = str(meta_row.get("Location", "") or "")
+            hints = _yahoo_suffix_hints(ex_txt, lo_txt, cur_txt)
+            us_first = lo_txt.strip().upper() in ("UNITED STATES", "USA", "US")
+            sym_found, diff_found = _resolve_yahoo_symbol(tk, float(ref_price), str(meta_date), tuple(hints), us_first)
+            if sym_found and diff_found is not None and diff_found <= 0.25:
+                yahoo_sym = sym_found
+            else:
+                yahoo_sym = ""
+                price_source_note = (
+                    "No Yahoo symbol matched the ISWD price, so this line uses the ISWD snapshot prices only."
+                )
+
     ohlc_df = pd.DataFrame()
-    if yf is not None and tk and window_start_dt is not None:
+    if yf is not None and yahoo_sym and window_start_dt is not None:
         try:
             start_str = (window_start_dt - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
             end_str = (sel_dt + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
-            hist = yf.Ticker(tk).history(start=start_str, end=end_str, interval="1d", auto_adjust=False)
+            hist = yf.Ticker(yahoo_sym).history(start=start_str, end=end_str, interval="1d", auto_adjust=False)
             if hist is not None and not hist.empty and {"Open", "High", "Low", "Close"}.issubset(hist.columns):
                 tmp = hist.reset_index().copy()
                 dt_col = "Date" if "Date" in tmp.columns else tmp.columns[0]
@@ -2146,13 +2283,15 @@ def build_investing_style_price_chart(
 
     fig = go.Figure()
     style_str = str(chart_style or "Candlestick + Remarks")
+    price_label = yahoo_sym or f"{tk} (ISWD snapshots)"
+    company_txt = f" ({name_filter})" if name_filter else ""
 
     # Colours / names used for every buy-sell event drawn on the graph
     style_map = {
         "🟢 New Buy": {"color": "#22c55e", "tag": "New stock"},
-        "📈 Increase (Buy)": {"color": "#22d3ee", "tag": "Increase (buy)"},
+        "📈 Increase (Buy)": {"color": "#2f7bff", "tag": "Increase (buy)"},
         "📉 Decrease (Sell)": {"color": "#ef4444", "tag": "Decrease (sell)"},
-        "🔴 Full Sell (Removed)": {"color": "#ec4899", "tag": "Full sell (remove)"},
+        "🔴 Full Sell (Removed)": {"color": "#ef4444", "tag": "Full sell (remove)"},
     }
     plot_events = [e_p for e_p in events if e_p["label"] in style_map]
 
@@ -2167,7 +2306,7 @@ def build_investing_style_price_chart(
                     high=ohlc_df["High"],
                     low=ohlc_df["Low"],
                     close=ohlc_df["Close"],
-                    name=f"{tk} Price",
+                    name=f"{price_label} Price",
                     increasing_line_color="#16a34a",
                     increasing_fillcolor="#16a34a",
                     decreasing_line_color="#ef4444",
@@ -2181,7 +2320,7 @@ def build_investing_style_price_chart(
                     x=ohlc_df["Date_str"],
                     y=ohlc_df["Close"],
                     mode="lines+markers",
-                    name=f"{tk} Close Price",
+                    name=f"{price_label} Close Price",
                     line=dict(color="#3b82f6", width=2.2),
                     marker=dict(size=5, color="#3b82f6"),
                     hovertemplate="%{x}<br>Close: %{y:,.2f}<extra></extra>",
@@ -2294,9 +2433,9 @@ def build_investing_style_price_chart(
 
     n_trade_events = sum(1 for e in events if e["label"] in trade_actions)
     fig.update_layout(
-        title=f"{tk} — {n_trade_events} Buy/Sell event(s) | {base_s or sel_s} → {sel_s}",
+        title=f"{tk}{company_txt} — {n_trade_events} Buy/Sell event(s) | {base_s or sel_s} → {sel_s}",
         xaxis_title=None,
-        yaxis_title="Price",
+        yaxis_title=f"Price ({cur_txt})" if cur_txt else "Price",
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
         hovermode="closest",
@@ -2329,6 +2468,11 @@ def build_investing_style_price_chart(
             range=[y_lo, y_hi] if y_lo is not None else None,
         ),
     )
+    if price_source_note:
+        fig.add_annotation(
+            xref="paper", yref="paper", x=0.0, y=-0.12, showarrow=False, xanchor="left",
+            text=price_source_note, font=dict(size=11, color="#fbbf24"),
+        )
     return fig, status_df
 
 
@@ -3090,12 +3234,37 @@ with tab2:
                 key=f"chart_actions_{chosen_ticker}",
             )
 
+            tk_names: list[str] = []
+            for _d_n in [selected_date] + sorted(snapshots.keys(), reverse=True):
+                _df_n = snapshots.get(_d_n)
+                if _df_n is None or _df_n.empty or "Ticker" not in _df_n.columns or "Name" not in _df_n.columns:
+                    continue
+                _m_n = _df_n[_df_n["Ticker"].astype(str).str.strip().str.upper() == chosen_ticker]
+                for _nm in _m_n["Name"].dropna().astype(str).str.strip():
+                    if _nm and _nm not in tk_names:
+                        tk_names.append(_nm)
+            chosen_company = None
+            if len(tk_names) > 1:
+                _default_idx = 0
+                if search_q:
+                    for _i_n, _nm in enumerate(tk_names):
+                        if search_q.lower() in _nm.lower():
+                            _default_idx = _i_n
+                            break
+                chosen_company = st.selectbox(
+                    f"Company (ticker {chosen_ticker} is used by more than one company)",
+                    tk_names,
+                    index=_default_idx,
+                    key=f"company_pick_{chosen_ticker}_{search_q}",
+                )
+
             fig_price, ev_table = build_investing_style_price_chart(
                 ticker=chosen_ticker,
                 snapshots_dict=snapshots,
                 selected_date=range_to,
                 compare_date=range_from if range_from != range_to else None,
                 only_filtered_comparison=False,
+                name_filter=chosen_company,
                 chart_style=price_chart_style,
                 selected_actions=chart_actions,
                 show_remarks=show_chart_labels,
@@ -3113,6 +3282,8 @@ with tab2:
             hist_rows = []
             for dt_k in sorted(snapshots.keys()):
                 sub = snapshots[dt_k][snapshots[dt_k]["Ticker"].astype(str).str.upper() == chosen_ticker]
+                if chosen_company and "Name" in sub.columns:
+                    sub = sub[sub["Name"].astype(str).str.strip().str.upper() == str(chosen_company).strip().upper()]
                 if not sub.empty:
                     r0 = sub.iloc[0]
                     hist_rows.append({
