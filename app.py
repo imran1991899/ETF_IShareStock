@@ -23,6 +23,11 @@ except ImportError:
     yf = None
 
 try:
+    from streamlit_autorefresh import st_autorefresh
+except ImportError:
+    st_autorefresh = None
+
+try:
     from download_daily import DAILY_DIR, DATES_LIST_FILE, parse_holdings_bytes, run_chromium_daily_download
 except ImportError:
     DAILY_DIR = os.path.join("data", "daily")
@@ -1315,6 +1320,76 @@ def _build_real_update(suggested_cell, live_price, calc_price=None) -> str:
 
     return f"{head} |  status : {status} | now USD {live_price:,.2f}"
 
+
+
+PREMKT_COL = "Pre-mrkt"
+PREMKT_REFRESH_SEC = 1800  # pre-market data refreshes every 30 minutes
+
+
+def _premarket_slot() -> int:
+    """30-minute slot id (aligned to :00 / :30) so pre-market data refreshes on every half hour."""
+    return int(time.time() // PREMKT_REFRESH_SEC)
+
+
+@st.cache_data(ttl=PREMKT_REFRESH_SEC, show_spinner=False)
+def fetch_premarket_data(ticker: str, slot: int) -> dict | None:
+    """Today's US pre-market price + previous close. Returns None until pre-market data is available.
+
+    `slot` is only a cache key: a new value every 30 minutes forces a fresh fetch, and a 'no data yet'
+    result is never kept longer than the current slot (so data shows up as soon as pre-market starts ~04:00 ET).
+    """
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        return None
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        et = ZoneInfo("America/New_York")
+        today_et = datetime.now(et).date()
+    except Exception:
+        return None
+
+    for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            url = f"{host}/v8/finance/chart/{quote_plus(tk)}?range=1d&interval=1m&includePrePost=true"
+            resp = requests.get(url, headers=OPENINSIDER_HEADERS, timeout=10)
+            if resp.status_code != 200:
+                continue
+            res = ((resp.json() or {}).get("chart") or {}).get("result") or []
+            if not res:
+                continue
+            meta = res[0].get("meta") or {}
+            pre_p = ((meta.get("currentTradingPeriod") or {}).get("pre")) or {}
+            pre_start, pre_end = pre_p.get("start"), pre_p.get("end")
+            if not pre_start or not pre_end:
+                continue
+            if datetime.fromtimestamp(int(pre_start), et).date() != today_et:
+                return None  # latest session returned is not today's -> pre-market not started yet / holiday
+            ts_list = res[0].get("timestamp") or []
+            closes = ((((res[0].get("indicators") or {}).get("quote") or [{}])[0]) or {}).get("close") or []
+            pre_px = None
+            for t_i, c_i in zip(ts_list, closes):
+                if c_i is not None and int(pre_start) <= int(t_i) < int(pre_end):
+                    pre_px = float(c_i)
+            if pre_px is None or pre_px <= 0:
+                return None
+            prev_close = _safe_float(meta.get("chartPreviousClose")) or _safe_float(meta.get("previousClose"))
+            if not prev_close or prev_close <= 0:
+                return None
+            return {"pre": pre_px, "cp": float(prev_close)}
+        except Exception:
+            continue
+    return None
+
+
+def _build_premarket_cell(pm: dict | None) -> str:
+    """Format like: -5.0%: CP $1.23 | PreM $1.07  (CP = current / last regular price, PreM = pre-market price)."""
+    if not pm:
+        return "N/A (belum ada data pre-market)"
+    cp_v, pre_v = float(pm["cp"]), float(pm["pre"])
+    pct = (pre_v - cp_v) / cp_v * 100.0
+    return f"{pct:+.1f}%: CP ${cp_v:,.2f} | PreM ${pre_v:,.2f}"
 
 
 @st.cache_data(ttl=1800)
@@ -3055,6 +3130,7 @@ with tab_watchlist:
             fetch_watchlist_row_data.clear()
             fetch_cashflow_debt_metrics.clear()
             fetch_live_price.clear()
+            fetch_premarket_data.clear()
         wl_rows = []
         wl_prog = st.progress(0.0)
         tot_wl = max(len(target_items), 1)
@@ -3156,7 +3232,17 @@ with tab_watchlist:
                     return "background-color: #d9ead3; color: #274e13; font-weight: bold;"
                 return ""
 
+            def _color_premkt(val: str) -> str:
+                s_v = str(val).strip()
+                if s_v.startswith("-"):
+                    return "background-color: #f4cccc; color: #990000; font-weight: bold;"
+                if s_v.startswith("+"):
+                    return "background-color: #d9ead3; color: #274e13; font-weight: bold;"
+                return ""
+
             styler = df_to_style.style
+            if PREMKT_COL in df_to_style.columns:
+                styler = styler.map(_color_premkt, subset=[PREMKT_COL])
             if REAL_UPDT_COL in df_to_style.columns:
                 styler = styler.map(_color_real_updt, subset=[REAL_UPDT_COL])
             if "Stock Health" in df_to_style.columns:
@@ -3234,6 +3320,23 @@ with tab_watchlist:
                 for sb_v, tk_v in zip(wl_view[SUGGESTED_BUY_COL], wl_view["Ticker"])
             ]
             wl_view.insert(list(wl_view.columns).index(SUGGESTED_BUY_COL) + 1, REAL_UPDT_COL, _real_vals)
+
+        if REAL_UPDT_COL in wl_view.columns:
+            from concurrent.futures import ThreadPoolExecutor
+
+            if st_autorefresh is not None:
+                st_autorefresh(interval=PREMKT_REFRESH_SEC * 1000, key="premkt_autorefresh")
+            _pm_slot = _premarket_slot()
+            _pm_tks = sorted({str(t_x).strip().upper() for t_x in wl_view["Ticker"].dropna()})
+            with ThreadPoolExecutor(max_workers=8) as _ex_pm:
+                _pm_map = dict(zip(_pm_tks, _ex_pm.map(lambda t_k: fetch_premarket_data(t_k, _pm_slot), _pm_tks)))
+            _pm_vals = [_build_premarket_cell(_pm_map.get(str(tk_v).strip().upper())) for tk_v in wl_view["Ticker"]]
+            wl_view.insert(list(wl_view.columns).index(REAL_UPDT_COL) + 1, PREMKT_COL, _pm_vals)
+            st.caption(
+                "Pre-mrkt: % = (PreM − CP) / CP. CP = harga semasa / penutup biasa terakhir, PreM = harga pre-market hari ini "
+                "(US 04:00–09:30 ET). Dikemas kini setiap 30 minit bermula sebaik data pre-market ada"
+                + ("." if st_autorefresh is not None else " (auto-refresh perlu `streamlit-autorefresh`; tanpanya data dikemas kini pada setiap interaksi / refresh halaman).")
+            )
 
         wl_col_config = _build_number_column_config(wl_view)
         if "Nama Syarikat" in wl_view.columns:
