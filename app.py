@@ -909,6 +909,80 @@ def _cross_event(fast: pd.Series, slow: pd.Series, lookback: int = 10) -> tuple[
     return None, 0
 
 
+def _suggest_buy_price(d: pd.DataFrame, checks: list[bool]) -> str:
+    """Suggest a buy price from all indicators (trend, momentum, volume, volatility, supports)."""
+    na_txt = "N/A"
+    try:
+        close, high, low, vol = d["Close"], d["High"], d["Low"], d["Volume"]
+        last_c = float(close.iloc[-1])
+        prev_c = close.shift(1)
+        tr = pd.concat([(high - low), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
+        atr_v = float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
+        if not (last_c > 0 and atr_v > 0):
+            return na_txt
+
+        s20 = _safe_float(close.rolling(20).mean().iloc[-1])
+        s50 = _safe_float(close.rolling(50).mean().iloc[-1])
+        s200 = _safe_float(close.rolling(200).mean().iloc[-1])
+
+        v20 = float(vol.tail(20).sum())
+        vwap_v = float(((high + low + close) / 3.0 * vol).tail(20).sum() / v20) if v20 > 0 else None
+
+        swing20 = float(low.tail(20).min())
+        swing60 = float(low.tail(60).min())
+        low_1y = float(low.tail(250).min())
+
+        delta = close.diff()
+        gain = delta.clip(lower=0.0).ewm(alpha=1 / 14, adjust=False).mean()
+        loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / 14, adjust=False).mean()
+        g_v, l_v = float(gain.iloc[-1]), float(loss.iloc[-1])
+        rsi_v = (100.0 if g_v > 0 else 50.0) if l_v == 0.0 else 100.0 - 100.0 / (1.0 + g_v / l_v)
+
+        pass_cnt = sum(1 for x in checks if x)
+        trend_ok = bool(checks[3]) if len(checks) > 3 else False
+
+        def _pick(cands, max_price):
+            valid = [(n, v) for n, v in cands if v is not None and v > 0 and v <= max_price]
+            return max(valid, key=lambda x: x[1]) if valid else None
+
+        near_cands = [("MA20", s20), ("VWAP20", vwap_v), ("MA50", s50), ("Swing Low 20H", swing20)]
+        deep_cands = [("MA200", s200), ("Swing Low 60H", swing60), ("Low 52 Minggu", low_1y)]
+        extended = rsi_v > 70.0 or (s20 is not None and last_c > s20 + 1.5 * atr_v)
+
+        buy = None
+        reason = ""
+        if pass_cnt >= 5 and trend_ok:
+            if extended:
+                pk = _pick(near_cands, last_c - 0.3 * atr_v)
+                if pk:
+                    buy, reason = pk[1], f"Tunggu Pullback ke {pk[0]}"
+                else:
+                    buy, reason = last_c - atr_v, "Tunggu Pullback 1x ATR"
+            else:
+                buy, reason = last_c, "Momentum Kuat - Beli Dekat Harga Semasa"
+        elif trend_ok or (s200 is not None and last_c > s200):
+            pk = _pick(near_cands, last_c - 0.3 * atr_v) or _pick(deep_cands, last_c - 0.3 * atr_v)
+            if pk:
+                buy, reason = pk[1], f"Beli di Support {pk[0]}"
+        else:
+            pk = _pick(deep_cands, last_c - atr_v) or _pick(near_cands, last_c - atr_v)
+            if pk:
+                buy, reason = pk[1], f"Tunggu Support Kukuh {pk[0]} (Trend Lemah)"
+
+        if buy is None or buy <= 0:
+            return "N/A (Tiada support di bawah harga)"
+
+        if reason.startswith("Momentum Kuat"):
+            zone_lo, zone_hi = last_c - 0.5 * atr_v, last_c
+        else:
+            zone_lo, zone_hi = buy - 0.5 * atr_v, min(buy + 0.25 * atr_v, last_c)
+        zone_lo = max(zone_lo, 0.0)
+        stop_loss = max(buy - 1.5 * atr_v, 0.0)
+        return f"USD {buy:,.2f} ({reason}) | Zon {zone_lo:,.2f}–{zone_hi:,.2f} | SL {stop_loss:,.2f}"
+    except Exception:
+        return na_txt
+
+
 def _compute_technical_signals_from_df(df: pd.DataFrame) -> dict:
     """Compute Avg Volume, RVOL, ATR, MA trend/crossover, RSI, MACD and VWAP confirmation.
 
@@ -917,7 +991,7 @@ def _compute_technical_signals_from_df(df: pd.DataFrame) -> dict:
     na_cell = "❌: N/A"
     cells = {c: na_cell for c in TECH_SIGNAL_COLS}
     checks = [False] * len(TECH_SIGNAL_COLS)
-    result = {"cells": cells, "checks": checks}
+    result = {"cells": cells, "checks": checks, "buy_cell": "N/A"}
 
     if df is None or df.empty:
         return result
@@ -1103,6 +1177,7 @@ def _compute_technical_signals_from_df(df: pd.DataFrame) -> dict:
     except Exception:
         pass
 
+    result["buy_cell"] = _suggest_buy_price(d, checks)
     return result
 
 
@@ -1190,6 +1265,7 @@ def fetch_watchlist_row_data(
     liquidity_cell = "❌: N/A"
     de_cell = "❌: N/A"
     tech_cells = {c: "❌: N/A" for c in TECH_SIGNAL_COLS}
+    suggested_buy_cell = "N/A"
     daily_svg = _build_sparkline_svg_uri([])
     week_svg = _build_sparkline_svg_uri([])
     month_svg = _build_sparkline_svg_uri([])
@@ -1512,6 +1588,7 @@ def fetch_watchlist_row_data(
             # Technical confirmation: Avg Volume, RVOL, ATR, MA trend/crossover, RSI, MACD, Volume & VWAP
             tech_sig = _compute_technical_signals(tk, t_obj)
             tech_cells = tech_sig["cells"]
+            suggested_buy_cell = tech_sig.get("buy_cell", "N/A")
             health_checks.extend(tech_sig["checks"])
             # Tier score: pass +1, fail -1, no data (N/A) 0
             for _tc in tech_cells.values():
@@ -1613,6 +1690,7 @@ def fetch_watchlist_row_data(
         "RSI (14)": tech_cells["RSI (14)"],
         "MACD (12,26,9)": tech_cells["MACD (12,26,9)"],
         "Volume & VWAP (Institutional)": tech_cells["Volume & VWAP (Institutional)"],
+        "Cadangan Harga Beli (Suggested Buy)": suggested_buy_cell,
         "daily": daily_svg,
         "week": week_svg,
         "month": month_svg,
@@ -2388,7 +2466,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v14|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v15|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
