@@ -1,5 +1,7 @@
 import glob
+import hashlib
 import io
+import json
 import os
 import re
 import time
@@ -2496,6 +2498,36 @@ def _build_number_column_config(df: pd.DataFrame) -> dict:
     return {col: st.column_config.NumberColumn(col, format="%,.2f") for col in num_cols}
 
 
+WATCHLIST_FILE = os.path.join("data", "watchlist_checked.json")
+WATCH_COL = "⭐ Watch"
+
+
+def _load_watchlist_checked() -> set[str]:
+    try:
+        if os.path.exists(WATCHLIST_FILE):
+            with open(WATCHLIST_FILE, "r", encoding="utf-8") as f_w:
+                data_w = json.load(f_w)
+            return {str(x).strip().upper() for x in data_w if str(x).strip()}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_watchlist_checked(tickers: set[str]) -> None:
+    try:
+        os.makedirs(os.path.dirname(WATCHLIST_FILE), exist_ok=True)
+        with open(WATCHLIST_FILE, "w", encoding="utf-8") as f_w:
+            json.dump(sorted(tickers), f_w)
+    except Exception:
+        pass
+
+
+# The checked (liked) watchlist tickers live in session state AND in a small file, so they stay when the
+# data is refreshed / the watchlist is regenerated, until the user un-checks them.
+if "watchlist_checked" not in st.session_state:
+    st.session_state["watchlist_checked"] = _load_watchlist_checked()
+
+
 if "action_status" not in st.session_state:
     st.session_state["action_status"] = None
 
@@ -2924,13 +2956,92 @@ with tab_watchlist:
                     width="small",
                 )
 
-        st.dataframe(
-            _style_watchlist_df(wl_view),
-            use_container_width=True,
-            hide_index=True,
-            height=620,
-            column_config=wl_col_config,
+        watched_set: set[str] = set(st.session_state.get("watchlist_checked", set()))
+        wl_view = wl_view.copy()
+        wl_view.insert(0, WATCH_COL, wl_view["Ticker"].astype(str).str.strip().str.upper().isin(watched_set))
+        wl_col_config[WATCH_COL] = st.column_config.CheckboxColumn(
+            WATCH_COL,
+            help="Tick to keep this stock in your watchlist. It stays ticked after refresh until you untick it.",
+            default=False,
+            width="small",
         )
+        st.caption(f"⭐ {len(watched_set)} saham ditanda dalam Watchlist Saya (kekal sehingga anda buang tanda).")
+
+        wl_disabled_cols = [c_w for c_w in wl_view.columns if c_w != WATCH_COL]
+        wl_editor_key = "wl_editor_" + hashlib.md5(",".join(wl_view["Ticker"].astype(str)).encode("utf-8")).hexdigest()
+        wl_edited = None
+        try:
+            wl_edited = st.data_editor(
+                _style_watchlist_df(wl_view),
+                use_container_width=True,
+                hide_index=True,
+                height=620,
+                column_config=wl_col_config,
+                disabled=wl_disabled_cols,
+                key=wl_editor_key,
+            )
+        except Exception:
+            try:
+                wl_edited = st.data_editor(
+                    wl_view,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=620,
+                    column_config=wl_col_config,
+                    disabled=wl_disabled_cols,
+                    key=wl_editor_key + "_plain",
+                )
+            except Exception:
+                st.dataframe(
+                    _style_watchlist_df(wl_view),
+                    use_container_width=True,
+                    hide_index=True,
+                    height=620,
+                    column_config=wl_col_config,
+                )
+
+        if wl_edited is not None and hasattr(wl_edited, "data") and not hasattr(wl_edited, "columns"):
+            wl_edited = wl_edited.data
+        if wl_edited is not None and hasattr(wl_edited, "columns") and WATCH_COL in wl_edited.columns:
+            watch_changed = False
+            flags_w = dict(
+                zip(
+                    wl_edited["Ticker"].astype(str).str.strip().str.upper(),
+                    wl_edited[WATCH_COL].fillna(False).astype(bool),
+                )
+            )
+            for tk_flag, is_on in flags_w.items():
+                if is_on and tk_flag not in watched_set:
+                    watched_set.add(tk_flag)
+                    watch_changed = True
+                elif (not is_on) and tk_flag in watched_set:
+                    watched_set.discard(tk_flag)
+                    watch_changed = True
+            if watch_changed:
+                st.session_state["watchlist_checked"] = watched_set
+                _save_watchlist_checked(watched_set)
+
+        with st.expander("💾 Backup / Restore Watchlist Saya"):
+            st.download_button(
+                "⬇️ Muat Turun Watchlist (.json)",
+                data=json.dumps(sorted(watched_set)),
+                file_name="watchlist_checked.json",
+                mime="application/json",
+                key="wl_download_btn",
+            )
+            wl_upload = st.file_uploader("Muat Naik Watchlist (.json)", type=["json"], key="wl_upload_file")
+            if wl_upload is not None:
+                wl_up_id = str(getattr(wl_upload, "file_id", wl_upload.name))
+                if st.session_state.get("wl_upload_done") != wl_up_id:
+                    try:
+                        loaded_w = json.loads(wl_upload.getvalue().decode("utf-8"))
+                        watched_set |= {str(x).strip().upper() for x in loaded_w if str(x).strip()}
+                        st.session_state["watchlist_checked"] = watched_set
+                        _save_watchlist_checked(watched_set)
+                        st.session_state["wl_upload_done"] = wl_up_id
+                        st.rerun()
+                    except Exception as exc_w:
+                        st.error(f"Could not read watchlist file: {exc_w}")
 
 with tab2:
     st.subheader(f"Each Stock Increase / Decrease (Buy / Sell): {selected_date}" + (f" vs {compare_date}" if compare_date else ""))
