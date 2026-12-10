@@ -834,6 +834,285 @@ def _build_tradingview_url(ticker: str, exchange_hint: str = "") -> str:
     return f"https://www.tradingview.com/chart/?symbol={symbol_encoded}"
 
 
+TECH_SIGNAL_COLS = [
+    "Average Volume",
+    "Relative Volume (RVOL)",
+    "ATR (14)",
+    "Moving Averages (Trend & Crossover)",
+    "RSI (14)",
+    "MACD (12,26,9)",
+    "Volume & VWAP (Institutional)",
+]
+
+
+def _fetch_ohlcv_history(ticker: str, yf_obj=None, range_str: str = "2y") -> pd.DataFrame:
+    df = pd.DataFrame()
+    if yf_obj is not None:
+        try:
+            h_df = yf_obj.history(period=range_str, interval="1d")
+            if h_df is not None and not h_df.empty and all(c in h_df.columns for c in ("High", "Low", "Close", "Volume")):
+                df = h_df[["High", "Low", "Close", "Volume"]].copy()
+        except Exception:
+            df = pd.DataFrame()
+
+    if df.empty or len(df) < 40:
+        tk = ticker.strip().upper()
+        for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+            try:
+                url = f"{host}/v8/finance/chart/{quote_plus(tk)}?range={range_str}&interval=1d"
+                resp = requests.get(url, headers=OPENINSIDER_HEADERS, timeout=12)
+                if resp.status_code != 200:
+                    continue
+                chart_res = ((resp.json() or {}).get("chart") or {}).get("result") or []
+                if not chart_res:
+                    continue
+                quote_blk = (((chart_res[0].get("indicators") or {}).get("quote") or [{}])[0]) or {}
+                df_fb = pd.DataFrame({
+                    "High": quote_blk.get("high"),
+                    "Low": quote_blk.get("low"),
+                    "Close": quote_blk.get("close"),
+                    "Volume": quote_blk.get("volume"),
+                })
+                df_fb = df_fb.apply(pd.to_numeric, errors="coerce").dropna(subset=["High", "Low", "Close"])
+                df_fb["Volume"] = df_fb["Volume"].fillna(0.0)
+                if len(df_fb) >= 40:
+                    df = df_fb
+                    break
+            except Exception:
+                continue
+    return df
+
+
+def _fmt_volume(val: float) -> str:
+    av = abs(float(val))
+    if av >= 1e9:
+        return f"{av / 1e9:.2f}B"
+    if av >= 1e6:
+        return f"{av / 1e6:.2f}M"
+    if av >= 1e3:
+        return f"{av / 1e3:.1f}K"
+    return f"{av:,.0f}"
+
+
+def _cross_event(fast: pd.Series, slow: pd.Series, lookback: int = 10) -> tuple[str | None, int]:
+    """Return ('golden'|'death'|None, bars_ago) for a crossover inside the last `lookback` bars."""
+    diff = (fast - slow).dropna()
+    if len(diff) < 2:
+        return None, 0
+    tail = diff.iloc[-(lookback + 1):]
+    vals = tail.values
+    for i in range(len(vals) - 1, 0, -1):
+        if vals[i - 1] <= 0 < vals[i]:
+            return "golden", len(vals) - 1 - i
+        if vals[i - 1] >= 0 > vals[i]:
+            return "death", len(vals) - 1 - i
+    return None, 0
+
+
+def _compute_technical_signals_from_df(df: pd.DataFrame) -> dict:
+    """Compute Avg Volume, RVOL, ATR, MA trend/crossover, RSI, MACD and VWAP confirmation.
+
+    Returns {"cells": {column: "✅/❌: text"}, "checks": [bool x 7]} (same order as TECH_SIGNAL_COLS).
+    """
+    na_cell = "❌: N/A"
+    cells = {c: na_cell for c in TECH_SIGNAL_COLS}
+    checks = [False] * len(TECH_SIGNAL_COLS)
+    result = {"cells": cells, "checks": checks}
+
+    if df is None or df.empty:
+        return result
+
+    d = df.copy()
+    for c in ("High", "Low", "Close", "Volume"):
+        if c not in d.columns:
+            return result
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d = d.dropna(subset=["High", "Low", "Close"])
+    d["Volume"] = d["Volume"].fillna(0.0)
+    # Drop trailing zero-volume bars (holiday / pre-market placeholder rows)
+    while len(d) > 1 and float(d["Volume"].iloc[-1]) <= 0:
+        d = d.iloc[:-1]
+    if len(d) < 40:
+        return result
+
+    close, high, low, vol = d["Close"], d["High"], d["Low"], d["Volume"]
+    last_c = float(close.iloc[-1])
+    prev_c = close.shift(1)
+
+    # 1) Average Volume (50D, excluding latest bar) & 2) Relative Volume
+    try:
+        base_vol = vol.iloc[:-1].tail(50)
+        avg_vol = float(base_vol.mean())
+        last_vol = float(vol.iloc[-1])
+        if avg_vol > 0:
+            avg_ok = avg_vol >= 1_000_000
+            cells[TECH_SIGNAL_COLS[0]] = f"{'✅' if avg_ok else '❌'}: {_fmt_volume(avg_vol)} (50D)"
+            checks[0] = bool(avg_ok)
+
+            rvol = last_vol / avg_vol
+            if rvol >= 2.0:
+                rv_lbl = "Lonjakan"
+            elif rvol >= 1.5:
+                rv_lbl = "Tinggi"
+            elif rvol >= 1.0:
+                rv_lbl = "Normal"
+            else:
+                rv_lbl = "Rendah"
+            rv_ok = rvol >= 1.0
+            cells[TECH_SIGNAL_COLS[1]] = f"{'✅' if rv_ok else '❌'}: {rvol:.2f}x ({rv_lbl})"
+            checks[1] = bool(rv_ok)
+    except Exception:
+        pass
+
+    # 3) ATR (14, Wilder)
+    try:
+        tr = pd.concat([(high - low), (high - prev_c).abs(), (low - prev_c).abs()], axis=1).max(axis=1)
+        atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+        atr_v = float(atr.iloc[-1])
+        atr_pct = atr_v / last_c * 100.0 if last_c > 0 else None
+        if atr_pct is not None:
+            if atr_pct < 2.0:
+                atr_lbl = "Volatiliti Rendah"
+            elif atr_pct <= 5.0:
+                atr_lbl = "Sederhana"
+            else:
+                atr_lbl = "Volatiliti Tinggi"
+            atr_ok = atr_pct <= 5.0
+            cells[TECH_SIGNAL_COLS[2]] = f"{'✅' if atr_ok else '❌'}: {atr_v:.2f} ({atr_pct:.1f}% harga) | {atr_lbl}"
+            checks[2] = bool(atr_ok)
+    except Exception:
+        pass
+
+    # 4) Moving Averages — trend direction & crossovers
+    try:
+        sma20 = close.rolling(20).mean()
+        sma50 = close.rolling(50).mean()
+        sma200 = close.rolling(200).mean()
+        s20, s50, s200 = _safe_float(sma20.iloc[-1]), _safe_float(sma50.iloc[-1]), _safe_float(sma200.iloc[-1])
+        if s50 is not None:
+            if s200 is not None:
+                if last_c > s50 > s200:
+                    trend_lbl, trend_ok = "Uptrend (Harga>MA50>MA200)", True
+                elif last_c > s200:
+                    trend_lbl, trend_ok = "Pullback (Atas MA200)", False
+                elif last_c < s50 < s200:
+                    trend_lbl, trend_ok = "Downtrend (Harga<MA50<MA200)", False
+                else:
+                    trend_lbl, trend_ok = "Sideways / Konsolidasi", False
+                ev_kind, ev_ago = _cross_event(sma50, sma200, lookback=10)
+                cross_pair = "MA50/200"
+                if ev_kind is None:
+                    ev_kind, ev_ago = _cross_event(sma20, sma50, lookback=10)
+                    cross_pair = "MA20/50"
+            else:
+                s20_ok = s20 is not None and s20 > s50
+                if last_c > s50 and s20_ok:
+                    trend_lbl, trend_ok = "Uptrend (Harga>MA50, MA20>MA50)", True
+                elif last_c < s50:
+                    trend_lbl, trend_ok = "Downtrend (Harga<MA50)", False
+                else:
+                    trend_lbl, trend_ok = "Sideways / Konsolidasi", False
+                ev_kind, ev_ago = _cross_event(sma20, sma50, lookback=10)
+                cross_pair = "MA20/50"
+
+            if ev_kind == "golden":
+                cross_txt = f"Golden Cross {cross_pair} ({ev_ago}h lalu)"
+            elif ev_kind == "death":
+                cross_txt = f"Death Cross {cross_pair} ({ev_ago}h lalu)"
+                trend_ok = False
+            else:
+                cross_txt = "Tiada Crossover Baru"
+            cells[TECH_SIGNAL_COLS[3]] = f"{'✅' if trend_ok else '❌'}: {trend_lbl} | {cross_txt}"
+            checks[3] = bool(trend_ok)
+    except Exception:
+        pass
+
+    # 5) RSI (14, Wilder)
+    try:
+        delta = close.diff()
+        gain = delta.clip(lower=0.0).ewm(alpha=1 / 14, adjust=False).mean()
+        loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / 14, adjust=False).mean()
+        g_v, l_v = float(gain.iloc[-1]), float(loss.iloc[-1])
+        if l_v == 0.0:
+            rsi_v = 100.0 if g_v > 0 else 50.0
+        else:
+            rsi_v = 100.0 - 100.0 / (1.0 + g_v / l_v)
+        if rsi_v > 70.0:
+            rsi_lbl = "Overbought"
+        elif rsi_v < 30.0:
+            rsi_lbl = "Oversold"
+        elif rsi_v < 40.0:
+            rsi_lbl = "Momentum Lemah"
+        else:
+            rsi_lbl = "Momentum Sihat"
+        rsi_ok = 40.0 <= rsi_v <= 70.0
+        cells[TECH_SIGNAL_COLS[4]] = f"{'✅' if rsi_ok else '❌'}: {rsi_v:.1f} ({rsi_lbl})"
+        checks[4] = bool(rsi_ok)
+    except Exception:
+        pass
+
+    # 6) MACD (12, 26, 9)
+    try:
+        ema12 = close.ewm(span=12, adjust=False).mean()
+        ema26 = close.ewm(span=26, adjust=False).mean()
+        macd_line = ema12 - ema26
+        sig_line = macd_line.ewm(span=9, adjust=False).mean()
+        hist = macd_line - sig_line
+        m_v, s_v, h_v = float(macd_line.iloc[-1]), float(sig_line.iloc[-1]), float(hist.iloc[-1])
+        ev_kind, ev_ago = _cross_event(macd_line, sig_line, lookback=5)
+        if ev_kind == "golden":
+            macd_lbl = f"Bullish Cross ({ev_ago}h lalu)"
+        elif ev_kind == "death":
+            macd_lbl = f"Bearish Cross ({ev_ago}h lalu)"
+        elif h_v > 0:
+            macd_lbl = "Bullish"
+        else:
+            macd_lbl = "Bearish"
+        macd_ok = h_v > 0
+        cells[TECH_SIGNAL_COLS[5]] = (
+            f"{'✅' if macd_ok else '❌'}: MACD {m_v:.2f} | Signal {s_v:.2f} | Hist {h_v:+.2f} ({macd_lbl})"
+        )
+        checks[5] = bool(macd_ok)
+    except Exception:
+        pass
+
+    # 7) Volume & VWAP (rolling 20D VWAP from daily bars + up/down volume = institutional confirmation)
+    try:
+        tp = (high + low + close) / 3.0
+        pv20 = (tp * vol).tail(20).sum()
+        v20 = vol.tail(20).sum()
+        if v20 > 0:
+            vwap_v = float(pv20 / v20)
+            chg = close.diff().tail(20)
+            vol20 = vol.tail(20)
+            up_vol = float(vol20[chg > 0].sum())
+            dn_vol = float(vol20[chg < 0].sum())
+            if dn_vol > 0:
+                ud_ratio = up_vol / dn_vol
+                ud_txt = f"{ud_ratio:.2f}x"
+            else:
+                ud_ratio = 99.0 if up_vol > 0 else 1.0
+                ud_txt = "N/A" if up_vol <= 0 else "Max"
+            above = last_c > vwap_v
+            vw_ok = above and ud_ratio >= 1.0
+            rel = ">" if above else "<"
+            cells[TECH_SIGNAL_COLS[6]] = (
+                f"{'✅' if vw_ok else '❌'}: Harga {last_c:.2f} {rel} VWAP20 {vwap_v:.2f} | Vol Naik/Turun {ud_txt}"
+            )
+            checks[6] = bool(vw_ok)
+    except Exception:
+        pass
+
+    return result
+
+
+def _compute_technical_signals(ticker: str, yf_obj=None) -> dict:
+    try:
+        return _compute_technical_signals_from_df(_fetch_ohlcv_history(ticker, yf_obj))
+    except Exception:
+        return _compute_technical_signals_from_df(pd.DataFrame())
+
+
 @st.cache_data(ttl=1800)
 def fetch_watchlist_row_data(
     ticker: str,
@@ -910,6 +1189,7 @@ def fetch_watchlist_row_data(
     pe_peg_cell = "❌: N/A"
     liquidity_cell = "❌: N/A"
     de_cell = "❌: N/A"
+    tech_cells = {c: "❌: N/A" for c in TECH_SIGNAL_COLS}
     daily_svg = _build_sparkline_svg_uri([])
     week_svg = _build_sparkline_svg_uri([])
     month_svg = _build_sparkline_svg_uri([])
@@ -1229,6 +1509,11 @@ def fetch_watchlist_row_data(
                 liquidity_cell = "❌: N/A"
                 health_checks.append(False)
 
+            # Technical confirmation: Avg Volume, RVOL, ATR, MA trend/crossover, RSI, MACD, Volume & VWAP
+            tech_sig = _compute_technical_signals(tk, t_obj)
+            tech_cells = tech_sig["cells"]
+            health_checks.extend(tech_sig["checks"])
+
             ev = float(_safe_float(info.get("enterpriseValue")) or _safe_float(nf_fb.get("ev")) or 0.0)
             if ev <= 0 and mcap_val > 0:
                 ev = mcap_val + net_debt
@@ -1314,6 +1599,13 @@ def fetch_watchlist_row_data(
         "Return on Equity (ROE)": roe_cell,
         "Price-to-Earnings (P/E) & PEG": pe_peg_cell,
         "Liquidity Ratios": liquidity_cell,
+        "Average Volume": tech_cells["Average Volume"],
+        "Relative Volume (RVOL)": tech_cells["Relative Volume (RVOL)"],
+        "ATR (14)": tech_cells["ATR (14)"],
+        "Moving Averages (Trend & Crossover)": tech_cells["Moving Averages (Trend & Crossover)"],
+        "RSI (14)": tech_cells["RSI (14)"],
+        "MACD (12,26,9)": tech_cells["MACD (12,26,9)"],
+        "Volume & VWAP (Institutional)": tech_cells["Volume & VWAP (Institutional)"],
         "daily": daily_svg,
         "week": week_svg,
         "month": month_svg,
@@ -2008,7 +2300,8 @@ with tab_watchlist:
     st.caption(
         "Menilai pegangan saham mengikut Stock Health, Tier Watchlist, Debt/Equity, ROE, P/E & PEG, Liquidity Ratios, "
         "Pemegang Saham Terbesar, Fail Form 4 SEC (OpenInsider), Saiz Pasaran, Status Split, Zon Harga Beli (Entry), "
-        "Hutang/Tunai, dan Nisbah EV/EBIT serta Net Debt/EBITDAX."
+        "Hutang/Tunai, dan Nisbah EV/EBIT serta Net Debt/EBITDAX. "
+        "Disertakan juga Average Volume, RVOL, ATR, Moving Averages, RSI, MACD serta Volume & VWAP (turut dikira dalam Stock Health)."
     )
 
     wl_ctrl1, wl_ctrl2, wl_ctrl3 = st.columns([2, 2, 1])
@@ -2088,7 +2381,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v13|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v14|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
@@ -2195,6 +2488,13 @@ with tab_watchlist:
                 "Return on Equity (ROE)",
                 "Price-to-Earnings (P/E) & PEG",
                 "Liquidity Ratios",
+                "Average Volume",
+                "Relative Volume (RVOL)",
+                "ATR (14)",
+                "Moving Averages (Trend & Crossover)",
+                "RSI (14)",
+                "MACD (12,26,9)",
+                "Volume & VWAP (Institutional)",
             ]:
                 if pf_col in df_to_style.columns:
                     styler = styler.map(_color_pass_fail, subset=[pf_col])
