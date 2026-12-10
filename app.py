@@ -1513,6 +1513,13 @@ def fetch_watchlist_row_data(
             tech_sig = _compute_technical_signals(tk, t_obj)
             tech_cells = tech_sig["cells"]
             health_checks.extend(tech_sig["checks"])
+            # Tier score: pass +1, fail -1, no data (N/A) 0
+            for _tc in tech_cells.values():
+                _tc_s = str(_tc).strip()
+                if _tc_s.startswith("✅"):
+                    tier_score += 1
+                elif _tc_s.startswith("❌") and "N/A" not in _tc_s:
+                    tier_score -= 1
 
             ev = float(_safe_float(info.get("enterpriseValue")) or _safe_float(nf_fb.get("ev")) or 0.0)
             if ev <= 0 and mcap_val > 0:
