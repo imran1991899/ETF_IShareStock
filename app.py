@@ -644,6 +644,23 @@ def fetch_openinsider_ticker(ticker: str, use_chromium_fallback: bool = False, m
     return df_oi
 
 
+def _classify_oi_trade_type(t_val) -> str:
+    """OpenInsider 'Trade Type' -> Buy / Sell / Change / Other.
+
+    Buy = P (open-market purchase), Sell = S (open-market sale), Change = share changes that are not an open-market
+    buy/sell (M option exercise, A grant, F tax withholding, G gift, X/C exercise or conversion, D return to issuer),
+    Other = everything else.
+    """
+    code = _clean_cell_text(t_val).upper()[:1]
+    if code == "P":
+        return "Buy"
+    if code == "S":
+        return "Sell"
+    if code in ("M", "A", "F", "G", "X", "C", "D"):
+        return "Change"
+    return "Other"
+
+
 def summarize_insider_for_date(
     oi_df: pd.DataFrame,
     target_date_str: str,
@@ -1221,7 +1238,7 @@ def fetch_watchlist_row_data(
     nf_fb = _fetch_nasdaq_finviz_fallback(tk)
 
     # 1. OpenInsider status (with Finviz Insider Trans cross-check when OpenInsider has no record)
-    oi_df = fetch_openinsider_ticker(tk, use_chromium_fallback=use_chromium_fallback, max_results=50)
+    oi_df = fetch_openinsider_ticker(tk, use_chromium_fallback=use_chromium_fallback, max_results=100)
     insider_status = "⚠️ TIADA REKOD"
     top_holder_txt = f"ISWD Weight ({etf_weight:.2f}%)"
     if not oi_df.empty:
@@ -1255,6 +1272,20 @@ def fetch_watchlist_row_data(
                     insider_status = "🔒 UNLOCK MORE CONTENT"
             except Exception:
                 pass
+
+    # OpenInsider totals for this stock (latest 100 filings): buy / sell / change / others
+    oi_buy_n = oi_sell_n = oi_change_n = oi_other_n = 0
+    if not oi_df.empty and "Trade Type" in oi_df.columns:
+        for _oi_t in oi_df["Trade Type"]:
+            _oi_k = _classify_oi_trade_type(_oi_t)
+            if _oi_k == "Buy":
+                oi_buy_n += 1
+            elif _oi_k == "Sell":
+                oi_sell_n += 1
+            elif _oi_k == "Change":
+                oi_change_n += 1
+            else:
+                oi_other_n += 1
 
     # 2. YFinance fundamentals, technicals, splits & news
     mcap_val = 0.0
@@ -1713,6 +1744,11 @@ def fetch_watchlist_row_data(
         "5y": five_y_svg,
         "Pemegang Saham Terbesar (% Pegangan)": top_holder_txt,
         "Status Fail Form 4 SEC (Jualan Insider)": insider_status,
+        "OpenInsider Buy": int(oi_buy_n),
+        "OpenInsider Sell": int(oi_sell_n),
+        "OpenInsider Change": int(oi_change_n),
+        "OpenInsider Others": int(oi_other_n),
+        "OpenInsider Total": int(oi_buy_n + oi_sell_n + oi_change_n + oi_other_n),
         "Saiz Pasaran": mcap_str,
         "Status Split": split_status,
         "Harga Semasa / Indikator": price_indicator,
@@ -1728,6 +1764,77 @@ def fetch_watchlist_row_data(
         "EV/EBIT": round(float(ev_ebit), 2),
         "Net Debt/EBITDAX (Adjusted)": round(float(net_debt_ebitda), 2),
     }
+
+
+def _norm_name_key(val) -> str:
+    return re.sub(r"\s+", " ", str(val or "")).strip().upper()
+
+
+def _compute_iswd_event_summary(snapshots_all: dict, upto_date: str, ticker_names: dict) -> dict:
+    """For every ticker: dates of New Stock / Increase / Decrease / Full Sell between consecutive ISWD snapshots."""
+    dates_sorted = sorted(d for d in snapshots_all.keys() if str(d) <= str(upto_date))
+    index: dict = {}
+    names_by_tk: dict = {}
+    for d_s in dates_sorted:
+        df_s = snapshots_all[d_s]
+        per: dict = {}
+        if df_s is not None and not df_s.empty and "Ticker" in df_s.columns:
+            tks = df_s["Ticker"].astype(str).str.strip().str.upper().tolist()
+            nms = df_s["Name"].astype(str).tolist() if "Name" in df_s.columns else [""] * len(df_s)
+            shs = (
+                pd.to_numeric(df_s["Shares"], errors="coerce").tolist()
+                if "Shares" in df_s.columns
+                else [float("nan")] * len(df_s)
+            )
+            for t_v, n_v, s_v in zip(tks, nms, shs):
+                if not t_v:
+                    continue
+                nk = _norm_name_key(n_v)
+                per.setdefault(t_v, []).append((nk, s_v))
+                names_by_tk.setdefault(t_v, set()).add(nk)
+        index[d_s] = per
+
+    def _shares_for(d_s, tk_u, name_key, multi):
+        entries = index.get(d_s, {}).get(tk_u)
+        if not entries:
+            return None
+        if multi and name_key:
+            entries = [e for e in entries if e[0] and (e[0] == name_key or e[0] in name_key or name_key in e[0])]
+            if not entries:
+                return None
+        for _nk, s_v in entries:
+            if s_v is not None and not pd.isna(s_v):
+                return float(s_v)
+        return None
+
+    out: dict = {}
+    for tk_raw, nm_raw in ticker_names.items():
+        tk_u = str(tk_raw).strip().upper()
+        name_key = _norm_name_key(nm_raw)
+        multi = len(names_by_tk.get(tk_u, set())) > 1
+        ev = {"new": [], "inc": [], "dec": [], "sell": []}
+        for i_d in range(1, len(dates_sorted)):
+            d_prev, d_curr = dates_sorted[i_d - 1], dates_sorted[i_d]
+            p_sh = _shares_for(d_prev, tk_u, name_key, multi)
+            c_sh = _shares_for(d_curr, tk_u, name_key, multi)
+            if p_sh is None and c_sh is None:
+                continue
+            if p_sh is None:
+                ev["new"].append(str(d_curr))
+            elif c_sh is None:
+                ev["sell"].append(str(d_curr))
+            elif c_sh > p_sh:
+                ev["inc"].append(str(d_curr))
+            elif c_sh < p_sh:
+                ev["dec"].append(str(d_curr))
+        out[tk_u] = ev
+    return out
+
+
+def _fmt_iswd_events(dates_list: list) -> str:
+    if not dates_list:
+        return "0"
+    return f"{len(dates_list)} — " + ", ".join(sorted(dates_list, reverse=True))
 
 
 def _gh_headers(token: str) -> dict[str, str]:
@@ -2820,7 +2927,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v16|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v17|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
@@ -2943,6 +3050,29 @@ with tab_watchlist:
                 styler = styler.map(_color_insider, subset=["Status Fail Form 4 SEC (Jualan Insider)"])
             return styler
 
+        wl_view = wl_view.copy()
+        iswd_ev_map = _compute_iswd_event_summary(
+            snapshots, selected_date, {x_it["Ticker"]: x_it["Name"] for x_it in target_items}
+        )
+        iswd_event_cols = [
+            ("ISWD New Stock", "new"),
+            ("ISWD Increase (Buy)", "inc"),
+            ("ISWD Decrease (Sell)", "dec"),
+            ("ISWD Full Sell (Removed)", "sell"),
+        ]
+        iswd_pos = (
+            list(wl_view.columns).index("OpenInsider Total") + 1
+            if "OpenInsider Total" in wl_view.columns
+            else len(wl_view.columns)
+        )
+        wl_tk_series = wl_view["Ticker"].astype(str).str.strip().str.upper()
+        for off_c, (col_nm, key_nm) in enumerate(iswd_event_cols):
+            wl_view.insert(
+                iswd_pos + off_c,
+                col_nm,
+                wl_tk_series.map(lambda t_k, k_n=key_nm: _fmt_iswd_events(iswd_ev_map.get(t_k, {}).get(k_n, []))),
+            )
+
         wl_col_config = _build_number_column_config(wl_view)
         if "Nama Syarikat" in wl_view.columns:
             wl_col_config["Nama Syarikat"] = st.column_config.LinkColumn(
@@ -2956,6 +3086,14 @@ with tab_watchlist:
                     width="small",
                 )
 
+        for oi_cnt_col in ["OpenInsider Buy", "OpenInsider Sell", "OpenInsider Change", "OpenInsider Others", "OpenInsider Total"]:
+            if oi_cnt_col in wl_view.columns:
+                wl_col_config[oi_cnt_col] = st.column_config.NumberColumn(oi_cnt_col, format="%d")
+        st.caption(
+            "OpenInsider columns count the latest 100 insider filings (US SEC Form 4): Buy = purchase, Sell = sale, "
+            "Change = option exercise / grant / tax / gift etc., Others = the rest. "
+            f"ISWD columns show how many times and on which dates the holding changed, up to {selected_date}."
+        )
         watched_set: set[str] = set(st.session_state.get("watchlist_checked", set()))
         wl_view = wl_view.copy()
         wl_view.insert(0, WATCH_COL, wl_view["Ticker"].astype(str).str.strip().str.upper().isin(watched_set))
