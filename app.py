@@ -1270,7 +1270,7 @@ def fetch_live_price(ticker: str) -> float | None:
     return None
 
 
-def _build_real_update(suggested_cell, live_price) -> str:
+def _build_real_update(suggested_cell, live_price, calc_price=None) -> str:
     """Compare the old 'Cadangan Harga Beli' with the real price now -> breakout / fall / maintain."""
     cell = str(suggested_cell or "").strip()
     m = _SUGGESTED_BUY_RE.search(cell)
@@ -1304,7 +1304,14 @@ def _build_real_update(suggested_cell, live_price) -> str:
         else:
             status = "maintain | masih dekat harga cadangan"
     else:
-        status = "maintain | tunggu pullback ke zon beli"
+        # Support / pullback type: price was at or near support when suggested. If it has since jumped away
+        # (rise of >= max(1.5 x ATR, 3%) from the price at suggestion time) the entry is gone -> missed.
+        ref_p = calc_price if (calc_price and calc_price > 0) else buy
+        jump_needed = max(1.5 * atr_est, 0.03 * ref_p)
+        if live_price - ref_p >= jump_needed:
+            status = "over support | rugi tak beli"
+        else:
+            status = "maintain | tunggu pullback ke zon beli"
 
     return f"{head} |  status : {status} | now USD {live_price:,.2f}"
 
@@ -1828,6 +1835,7 @@ def fetch_watchlist_row_data(
         "ATR (14)": tech_cells["ATR (14)"],
         "Average Volume": tech_cells["Average Volume"],
         "Cadangan Harga Beli (Suggested Buy)": suggested_buy_cell,
+        "_calc_price": float(locals().get("curr_p") or 0.0),
         "daily": daily_svg,
         "week": week_svg,
         "month": month_svg,
@@ -3040,7 +3048,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v17|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v18|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
@@ -3142,7 +3150,7 @@ with tab_watchlist:
                 s_v = str(val)
                 if "status : fall" in s_v:
                     return "background-color: #f4cccc; color: #990000; font-weight: bold;"
-                if "status : breakout" in s_v:
+                if "status : breakout" in s_v or "status : over support" in s_v:
                     return "background-color: #cfe2f3; color: #0b5394; font-weight: bold;"
                 if "status : maintain" in s_v:
                     return "background-color: #d9ead3; color: #274e13; font-weight: bold;"
@@ -3177,7 +3185,7 @@ with tab_watchlist:
             return styler
 
         wl_view = wl_view.drop(
-            columns=["Tier Watchlist", "Nisbah Hutang (D/E)", "EV/EBIT", "Net Debt/EBITDAX (Adjusted)"],
+            columns=["Tier Watchlist", "Nisbah Hutang (D/E)", "EV/EBIT", "Net Debt/EBITDAX (Adjusted)", "_calc_price"],
             errors="ignore",
         ).copy()
         _prio_cols = [c_p for c_p in WATCHLIST_INDICATOR_PRIORITY if c_p in wl_view.columns]
@@ -3214,8 +3222,15 @@ with tab_watchlist:
             _live_tks = sorted({str(t_x).strip().upper() for t_x in wl_view["Ticker"].dropna()})
             with ThreadPoolExecutor(max_workers=8) as _ex:
                 _live_map = dict(zip(_live_tks, _ex.map(fetch_live_price, _live_tks)))
+            _calc_map = {}
+            if "_calc_price" in wl_df.columns:
+                _calc_map = dict(zip(wl_df["Ticker"].astype(str).str.strip().str.upper(), wl_df["_calc_price"]))
             _real_vals = [
-                _build_real_update(sb_v, _live_map.get(str(tk_v).strip().upper()))
+                _build_real_update(
+                    sb_v,
+                    _live_map.get(str(tk_v).strip().upper()),
+                    _calc_map.get(str(tk_v).strip().upper()),
+                )
                 for sb_v, tk_v in zip(wl_view[SUGGESTED_BUY_COL], wl_view["Ticker"])
             ]
             wl_view.insert(list(wl_view.columns).index(SUGGESTED_BUY_COL) + 1, REAL_UPDT_COL, _real_vals)
