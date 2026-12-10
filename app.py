@@ -1902,9 +1902,11 @@ def build_investing_style_price_chart(
     snapshots_dict: dict[str, pd.DataFrame],
     selected_date: str,
     compare_date: str | None = None,
-    lookback_days: int = 30,
+    lookback_days: int = 183,
     chart_style: str = "Candlestick + Remarks",
     show_remarks: bool = True,
+    only_filtered_comparison: bool = True,
+    selected_actions: list[str] | None = None,
     **kwargs,
 ) -> tuple[go.Figure, pd.DataFrame]:
     tk = str(ticker or "").strip().upper()
@@ -1917,6 +1919,8 @@ def build_investing_style_price_chart(
     if compare_date is None and selected_date:
         earlier_dates = [d for d in sorted_dates if d < selected_date]
         compare_date = earlier_dates[-1] if earlier_dates else None
+    if compare_date is not None and str(compare_date) == str(selected_date):
+        compare_date = None
 
     def _to_float_or_none(val) -> float | None:
         if val is None or pd.isna(val):
@@ -1942,81 +1946,77 @@ def build_investing_style_price_chart(
         wt = _to_float_or_none(r0.get("Weight (%)"))
         return sh, pr, wt
 
+    def _classify_change(p_sh: float | None, c_sh: float | None) -> tuple[str, float]:
+        if p_sh is None and c_sh is None:
+            return "⚪ Not Held in Both Dates", 0.0
+        if p_sh is None:
+            return "🟢 New Buy", float(c_sh)
+        if c_sh is None:
+            return "🔴 Full Sell (Removed)", -float(p_sh)
+        d_sh = float(c_sh) - float(p_sh)
+        if d_sh > 0:
+            return "📈 Increase (Buy)", d_sh
+        if d_sh < 0:
+            return "📉 Decrease (Sell)", d_sh
+        return "➖ Unchanged", 0.0
+
     prev_shares, prev_price, prev_weight = _get_stock_row(compare_date)
     curr_shares, curr_price, curr_weight = _get_stock_row(selected_date)
 
     if compare_date is None:
         status_label = "📌 Selected Date Snapshot"
         diff_shares = 0.0
-    elif prev_shares is None and curr_shares is not None:
-        status_label = "🟢 New Buy"
-        diff_shares = curr_shares
-    elif prev_shares is not None and curr_shares is None:
-        status_label = "🔴 Full Sell (Removed)"
-        diff_shares = -prev_shares
-    elif prev_shares is not None and curr_shares is not None:
-        diff_shares = curr_shares - prev_shares
-        if diff_shares > 0:
-            status_label = "📈 Increase (Buy)"
-        elif diff_shares < 0:
-            status_label = "📉 Decrease (Sell)"
-        else:
-            status_label = "➖ Unchanged"
     else:
-        status_label = "⚪ Not Held in Both Dates"
-        diff_shares = 0.0
+        status_label, diff_shares = _classify_change(prev_shares, curr_shares)
 
-    status_df = pd.DataFrame([{
-        "Ticker": tk,
-        "Compare Date": compare_date or "-",
-        "Selected Date": selected_date or "-",
-        "Status on Selected Date": status_label,
-        "Prev Shares": round(prev_shares, 2) if prev_shares is not None else 0.0,
-        "Current Shares": round(curr_shares, 2) if curr_shares is not None else 0.0,
-        "Shares Change": round(diff_shares, 2),
-        "Prev Price": round(prev_price, 4) if prev_price is not None else None,
-        "Current Price": round(curr_price, 4) if curr_price is not None else None,
-        "Current Weight (%)": round(curr_weight, 2) if curr_weight is not None else 0.0,
-    }])
+    # ~6 month chart window (or the whole From -> To range when it is longer than 6 months)
+    sel_dt = pd.to_datetime(selected_date, errors="coerce")
+    base_dt = pd.to_datetime(compare_date, errors="coerce") if compare_date else sel_dt
+    if pd.isna(base_dt):
+        base_dt = sel_dt
+    window_start_dt = None
+    if pd.notna(sel_dt):
+        window_start_dt = min(base_dt, sel_dt - pd.Timedelta(days=int(lookback_days or 183)))
+    window_start_str = (
+        window_start_dt.strftime("%Y-%m-%d") if window_start_dt is not None else str(compare_date or selected_date)
+    )
 
     ohlc_df = pd.DataFrame()
-    if yf is not None and tk and selected_date:
+    if yf is not None and tk and window_start_dt is not None:
         try:
-            base_start = pd.to_datetime(compare_date or selected_date, errors="coerce")
-            end_dt_parsed = pd.to_datetime(selected_date, errors="coerce")
-            if pd.notna(base_start) and pd.notna(end_dt_parsed):
-                start_str = (base_start - pd.Timedelta(days=int(lookback_days or 30))).strftime("%Y-%m-%d")
-                end_str = (end_dt_parsed + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
-                hist = yf.Ticker(tk).history(start=start_str, end=end_str, interval="1d", auto_adjust=False)
-                if hist is not None and not hist.empty and {"Open", "High", "Low", "Close"}.issubset(hist.columns):
-                    tmp = hist.reset_index().copy()
-                    dt_col = "Date" if "Date" in tmp.columns else tmp.columns[0]
-                    dt_series = pd.to_datetime(tmp[dt_col], errors="coerce")
+            start_str = (window_start_dt - pd.Timedelta(days=5)).strftime("%Y-%m-%d")
+            end_str = (sel_dt + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
+            hist = yf.Ticker(tk).history(start=start_str, end=end_str, interval="1d", auto_adjust=False)
+            if hist is not None and not hist.empty and {"Open", "High", "Low", "Close"}.issubset(hist.columns):
+                tmp = hist.reset_index().copy()
+                dt_col = "Date" if "Date" in tmp.columns else tmp.columns[0]
+                dt_series = pd.to_datetime(tmp[dt_col], errors="coerce")
+                try:
+                    dt_series = dt_series.dt.tz_localize(None)
+                except TypeError:
                     try:
-                        dt_series = dt_series.dt.tz_localize(None)
-                    except TypeError:
-                        try:
-                            dt_series = dt_series.dt.tz_convert(None)
-                        except Exception:
-                            pass
-                    tmp["Date_str"] = dt_series.dt.strftime("%Y-%m-%d")
-                    for c in ["Open", "High", "Low", "Close"]:
-                        tmp[c] = pd.to_numeric(tmp[c], errors="coerce")
-                    tmp = tmp.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])
-                    tmp = tmp[tmp["Date_str"] <= str(selected_date)]
-                    if not tmp.empty:
-                        ohlc_df = tmp
+                        dt_series = dt_series.dt.tz_convert(None)
+                    except Exception:
+                        pass
+                tmp["Date_str"] = dt_series.dt.strftime("%Y-%m-%d")
+                for c in ["Open", "High", "Low", "Close"]:
+                    tmp[c] = pd.to_numeric(tmp[c], errors="coerce")
+                tmp = tmp.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])
+                tmp = tmp[tmp["Date_str"] <= str(selected_date)]
+                if not tmp.empty:
+                    ohlc_df = tmp
         except Exception:
             ohlc_df = pd.DataFrame()
 
     if ohlc_df.empty:
+        # Fallback: build the price line from every ISWD snapshot date inside the chart window
         fb_rows = []
-        if compare_date and prev_price is not None:
-            fb_rows.append({"Date_str": str(compare_date), "Close": float(prev_price)})
-        if selected_date and curr_price is not None:
-            fb_rows.append({"Date_str": str(selected_date), "Close": float(curr_price)})
-        elif selected_date and prev_price is not None:
-            fb_rows.append({"Date_str": str(selected_date), "Close": float(prev_price)})
+        for d_s in sorted_dates:
+            if d_s < window_start_str or d_s > str(selected_date):
+                continue
+            _, pr_s, _ = _get_stock_row(d_s)
+            if pr_s is not None:
+                fb_rows.append({"Date_str": str(d_s), "Close": float(pr_s)})
         if fb_rows:
             fb = pd.DataFrame(fb_rows)
             fb["Close"] = pd.to_numeric(fb["Close"], errors="coerce")
@@ -2024,6 +2024,49 @@ def build_investing_style_price_chart(
             fb["High"] = fb[["Open", "Close"]].max(axis=1)
             fb["Low"] = fb[["Open", "Close"]].min(axis=1)
             ohlc_df = fb.dropna(subset=["Open", "High", "Low", "Close", "Date_str"])[["Date_str", "Open", "High", "Low", "Close"]].copy()
+
+    # Events: every snapshot date inside the range is compared with the snapshot before it
+    sel_s = str(selected_date or "")
+    base_s = str(compare_date) if compare_date else None
+    scope_lo = base_s if (only_filtered_comparison and base_s) else window_start_str
+    trade_actions = ["🟢 New Buy", "📈 Increase (Buy)", "📉 Decrease (Sell)", "🔴 Full Sell (Removed)"]
+    actions_set = set(selected_actions) if selected_actions is not None else set(trade_actions)
+
+    events: list[dict] = []
+    for i_d in range(1, len(sorted_dates)):
+        d_p, d_c = sorted_dates[i_d - 1], sorted_dates[i_d]
+        if d_c <= scope_lo or d_c > sel_s:
+            continue
+        p_sh, p_pr, _p_wt = _get_stock_row(d_p)
+        c_sh, c_pr, c_wt = _get_stock_row(d_c)
+        lbl_e, diff_e = _classify_change(p_sh, c_sh)
+        if lbl_e == "⚪ Not Held in Both Dates":
+            continue
+        if lbl_e in actions_set or d_c == sel_s:
+            events.append({
+                "date": d_c, "from": d_p, "label": lbl_e, "p_sh": p_sh, "c_sh": c_sh,
+                "diff": diff_e, "p_pr": p_pr, "c_pr": c_pr, "c_wt": c_wt,
+            })
+
+    if not any(e["date"] == sel_s for e in events):
+        events.append({
+            "date": sel_s, "from": base_s or "-", "label": status_label, "p_sh": prev_shares, "c_sh": curr_shares,
+            "diff": diff_shares, "p_pr": prev_price, "c_pr": curr_price, "c_wt": curr_weight,
+        })
+    events.sort(key=lambda e: e["date"])
+
+    status_df = pd.DataFrame([{
+        "Ticker": tk,
+        "Event Date": e["date"],
+        "From Snapshot": e["from"],
+        "Event": e["label"],
+        "Prev Shares": round(e["p_sh"], 2) if e["p_sh"] is not None else 0.0,
+        "Current Shares": round(e["c_sh"], 2) if e["c_sh"] is not None else 0.0,
+        "Shares Change": round(e["diff"], 2),
+        "Prev Price": round(e["p_pr"], 4) if e["p_pr"] is not None else None,
+        "Current Price": round(e["c_pr"], 4) if e["c_pr"] is not None else None,
+        "Current Weight (%)": round(e["c_wt"], 2) if e["c_wt"] is not None else 0.0,
+    } for e in events])
 
     fig = go.Figure()
     style_str = str(chart_style or "Candlestick + Remarks")
@@ -2065,45 +2108,40 @@ def build_investing_style_price_chart(
         "📌 Selected Date Snapshot": {"color": "#38bdf8", "symbol": "diamond", "tag": "HOLDING"},
         "⚪ Not Held in Both Dates": {"color": "#6b7280", "symbol": "x", "tag": "NOT HELD"},
     }
-    st_cfg = style_map.get(status_label, style_map["➖ Unchanged"])
 
     if not ohlc_df.empty:
         candle_dates = ohlc_df["Date_str"].tolist()
         y_min = float(ohlc_df["Low"].min())
         y_max = float(ohlc_df["High"].max())
         span = max(y_max - y_min, 0.05)
+        axis_floor = y_min - 0.08 * span
 
-        def _resolve_candle_date(target_d: str | None) -> str | None:
-            if not target_d:
-                return None
+        def _resolve_candle_row(target_d: str | None) -> pd.Series:
             t_s = str(target_d)
             if t_s in candle_dates:
-                return t_s
+                return ohlc_df[ohlc_df["Date_str"] == t_s].iloc[0]
             earlier = [d for d in candle_dates if d <= t_s]
-            return earlier[-1] if earlier else candle_dates[-1]
+            pick_d = earlier[-1] if earlier else candle_dates[0]
+            return ohlc_df[ohlc_df["Date_str"] == pick_d].iloc[0]
 
-        prev_s_txt = f"{prev_shares:,.0f}" if prev_shares is not None else "0"
-        curr_s_txt = f"{curr_shares:,.0f}" if curr_shares is not None else "0"
-        sign_txt = "+" if diff_shares > 0 else ""
-
-        comp_plot_d = _resolve_candle_date(compare_date)
-        if comp_plot_d and compare_date:
-            row_prev = ohlc_df[ohlc_df["Date_str"] == comp_plot_d].iloc[0]
+        if compare_date:
+            prev_s_txt = f"{prev_shares:,.0f}" if prev_shares is not None else "0"
+            row_prev = _resolve_candle_row(compare_date)
             comp_marker_y = float(row_prev["Low"]) - 0.04 * span
             comp_color = "#f59e0b"
             comp_remark = f"BASE [{compare_date}]: {prev_s_txt} sh"
 
             fig.add_shape(
                 type="line",
-                x0=comp_plot_d,
-                x1=comp_plot_d,
-                y0=y_min - 0.08 * span,
+                x0=str(compare_date),
+                x1=str(compare_date),
+                y0=axis_floor,
                 y1=comp_marker_y,
                 line=dict(color=comp_color, width=1.4, dash="dash"),
             )
             fig.add_trace(
                 go.Scatter(
-                    x=[comp_plot_d],
+                    x=[str(compare_date)],
                     y=[comp_marker_y],
                     mode="markers+text" if show_remarks else "markers",
                     name=f"Compare Date ({compare_date})",
@@ -2123,56 +2161,71 @@ def build_investing_style_price_chart(
                 )
             )
 
-        sel_plot_d = _resolve_candle_date(selected_date)
-        if sel_plot_d:
-            row_curr = ohlc_df[ohlc_df["Date_str"] == sel_plot_d].iloc[0]
-            is_sell = "Sell" in status_label
-            if is_sell:
-                sel_marker_y = float(row_curr["High"]) + 0.04 * span
-                sel_text_pos = "top center"
-            else:
-                sel_marker_y = float(row_curr["Low"]) - 0.04 * span
-                sel_text_pos = "bottom center"
+        # One legend entry per event type, one marker + vertical line per event date
+        by_label: dict[str, list[tuple[int, dict]]] = {}
+        for k_e, ev in enumerate(events):
+            by_label.setdefault(ev["label"], []).append((k_e, ev))
 
-            sel_remark = (
-                f"{st_cfg['tag']} [{selected_date}]: "
-                f"{prev_s_txt} -> {curr_s_txt} ({sign_txt}{diff_shares:,.0f} sh)"
-            )
+        for lbl_e, items_e in by_label.items():
+            cfg_e = style_map.get(lbl_e, style_map["➖ Unchanged"])
+            xs_e, ys_e, txt_e, hov_e, pos_e = [], [], [], [], []
+            for k_e, ev in items_e:
+                row_c = _resolve_candle_row(ev["date"])
+                is_sell_e = "Sell" in lbl_e
+                stagger = (k_e % 3) * 0.05 * span
+                if is_sell_e:
+                    y_m = float(row_c["High"]) + 0.04 * span + stagger
+                    pos_e.append("top center")
+                else:
+                    y_m = float(row_c["Low"]) - 0.04 * span - stagger
+                    pos_e.append("bottom center")
 
-            fig.add_shape(
-                type="line",
-                x0=sel_plot_d,
-                x1=sel_plot_d,
-                y0=y_min - 0.08 * span,
-                y1=sel_marker_y,
-                line=dict(color=st_cfg["color"], width=1.6, dash="dot"),
-            )
+                p_txt = f"{ev['p_sh']:,.0f}" if ev["p_sh"] is not None else "0"
+                c_txt = f"{ev['c_sh']:,.0f}" if ev["c_sh"] is not None else "0"
+                sign_e = "+" if ev["diff"] > 0 else ""
+                xs_e.append(ev["date"])
+                ys_e.append(y_m)
+                txt_e.append(f"{cfg_e['tag']} [{ev['date']}]<br>{p_txt} -> {c_txt} ({sign_e}{ev['diff']:,.0f} sh)")
+                hov_e.append(
+                    f"<b>{tk}</b> — {lbl_e}<br>"
+                    f"Event Date: {ev['date']}<br>"
+                    f"Compared With: {ev['from']}<br>"
+                    f"Shares: {p_txt} -> {c_txt} ({sign_e}{ev['diff']:,.2f})"
+                )
+                fig.add_shape(
+                    type="line",
+                    x0=ev["date"],
+                    x1=ev["date"],
+                    y0=axis_floor,
+                    y1=y_m,
+                    line=dict(color=cfg_e["color"], width=1.6, dash="dot"),
+                )
+
             fig.add_trace(
                 go.Scatter(
-                    x=[sel_plot_d],
-                    y=[sel_marker_y],
+                    x=xs_e,
+                    y=ys_e,
                     mode="markers+text" if show_remarks else "markers",
-                    name=f"{status_label} ({selected_date})",
-                    text=[sel_remark] if show_remarks else None,
-                    textposition=sel_text_pos,
-                    textfont=dict(size=11, color=st_cfg["color"]),
+                    name=f"{lbl_e} ({len(items_e)})",
+                    text=txt_e if show_remarks else None,
+                    textposition=pos_e,
+                    textfont=dict(size=10, color=cfg_e["color"]),
                     marker=dict(
-                        symbol=st_cfg["symbol"],
+                        symbol=cfg_e["symbol"],
                         size=12,
-                        color=st_cfg["color"],
+                        color=cfg_e["color"],
                         line=dict(color="#ffffff", width=1.2),
                     ),
-                    hovertemplate=(
-                        f"<b>{tk}</b> — {status_label}<br>"
-                        f"Selected Date: {selected_date}<br>"
-                        f"Compare Date: {compare_date or 'N/A'}<br>"
-                        f"Shares: {prev_s_txt} -> {curr_s_txt} ({sign_txt}{diff_shares:,.2f})<extra></extra>"
-                    ),
+                    hovertext=hov_e,
+                    hoverinfo="text",
                 )
             )
 
+    n_trade_events = sum(1 for e in events if e["label"] in trade_actions)
     fig.update_layout(
-        title=f"{tk} — {status_label} on {selected_date} (vs {compare_date or 'N/A'})",
+        title=(
+            f"{tk} — {n_trade_events} Buy/Sell event(s) | {base_s or sel_s} → {sel_s} | Overall: {status_label}"
+        ),
         xaxis_title="Date",
         yaxis_title="Price",
         xaxis_rangeslider_visible=False,
@@ -2190,6 +2243,11 @@ def build_investing_style_price_chart(
             spikethickness=1,
             showline=True,
             linecolor="#475569",
+            range=(
+                [window_start_str, (sel_dt + pd.Timedelta(days=2)).strftime("%Y-%m-%d")]
+                if window_start_dt is not None
+                else None
+            ),
         ),
         yaxis=dict(
             showspikes=True,
@@ -2202,10 +2260,10 @@ def build_investing_style_price_chart(
             showline=True,
             linecolor="#475569",
         ),
-        
     )
     return fig, status_df
-    
+
+
 def _classify_trade_action(row: pd.Series) -> str:
     prev_shares = row.get("Shares_prev")
     curr_shares = row.get("Shares_curr")
@@ -2328,6 +2386,24 @@ with st.sidebar:
     locations = sorted(df_curr["Location"].dropna().unique()) if "Location" in df_curr.columns else []
     sel_locations = st.multiselect("Location", locations, default=locations)
 
+    all_tk_names: dict[str, str] = {}
+    for _dt_k in snapshots:
+        _df_s = snapshots[_dt_k]
+        if _df_s is None or _df_s.empty or "Ticker" not in _df_s.columns:
+            continue
+        _tk_s = _df_s["Ticker"].astype(str).str.strip().str.upper()
+        _nm_s = _df_s["Name"].astype(str) if "Name" in _df_s.columns else pd.Series([""] * len(_df_s), index=_df_s.index)
+        for _t, _n in zip(_tk_s, _nm_s):
+            if _t and _t not in all_tk_names:
+                all_tk_names[_t] = _n
+    stock_filter_choice = st.selectbox(
+        "🔎 Single Stock Filter (applies to all tabs)",
+        ["All Stocks"] + sorted(all_tk_names.keys()),
+        index=0,
+        format_func=lambda t: t if t == "All Stocks" else f"{t} — {all_tk_names.get(t, '')}"[:60],
+    )
+    stock_filter_tk = "" if stock_filter_choice == "All Stocks" else str(stock_filter_choice).strip().upper()
+
     st.divider()
     st.header("OpenInsider Settings")
     oi_date_basis = st.selectbox("Date Column", ["Trade Date", "Filing Date"], index=0)
@@ -2340,6 +2416,11 @@ if sel_sectors and "Sector" in filtered.columns:
     filtered = filtered[filtered["Sector"].isin(sel_sectors)]
 if sel_locations and "Location" in filtered.columns:
     filtered = filtered[filtered["Location"].isin(sel_locations)]
+if stock_filter_tk and "Ticker" in filtered.columns:
+    filtered = filtered[filtered["Ticker"].astype(str).str.strip().str.upper() == stock_filter_tk]
+    st.info(f"🔎 Single stock filter active: **{stock_filter_tk}** — all tabs and tables show this stock only.")
+    if filtered.empty:
+        st.warning(f"{stock_filter_tk} is not held on {selected_date} (or is excluded by the Sector / Location filters).")
 
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Selected Date", selected_date)
@@ -2363,6 +2444,8 @@ with tab1:
     st.subheader("Analyst Graph: Total Stocks vs Date")
     rows = []
     for dt_k, dt_df in sorted(snapshots.items(), reverse=True):
+        if stock_filter_tk and "Ticker" in dt_df.columns:
+            dt_df = dt_df[dt_df["Ticker"].astype(str).str.strip().str.upper() == stock_filter_tk]
         eq_count = int((dt_df["Asset Class"] == "Equity").sum()) if "Asset Class" in dt_df.columns else len(dt_df)
         rows.append({
             "Date": dt_k,
@@ -2476,6 +2559,20 @@ with tab_watchlist:
                         "Price": 0.0,
                         "Weight": 0.0,
                     })
+
+    if stock_filter_tk:
+        target_items = [x for x in target_items if x["Ticker"] == stock_filter_tk]
+        if not target_items:
+            match_sf = df_curr[df_curr["Ticker"].astype(str).str.strip().str.upper() == stock_filter_tk]
+            r_sf = match_sf.iloc[0] if not match_sf.empty else None
+            target_items.append({
+                "Ticker": stock_filter_tk,
+                "Name": str(r_sf.get("Name", stock_filter_tk)) if r_sf is not None else all_tk_names.get(stock_filter_tk, stock_filter_tk),
+                "Sector": str(r_sf.get("Sector", "-")) if r_sf is not None else "-",
+                "Location": str(r_sf.get("Location", "-")) if r_sf is not None else "-",
+                "Price": float(r_sf.get("Price", 0.0) or 0.0) if r_sf is not None else 0.0,
+                "Weight": float(r_sf.get("Weight (%)", 0.0) or 0.0) if r_sf is not None else 0.0,
+            })
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
@@ -2647,6 +2744,8 @@ with tab2:
             merged["Market Value Change"] = (merged["Market Value_curr"].fillna(0.0) - merged["Market Value_prev"].fillna(0.0)).round(2)
 
         merged["Action (Purchase / Sell)"] = merged.apply(_classify_trade_action, axis=1)
+        if stock_filter_tk:
+            merged = merged[merged["Ticker"].astype(str).str.strip().str.upper() == stock_filter_tk].copy()
 
         action_filter = st.multiselect(
             "Filter by Action",
@@ -2713,6 +2812,151 @@ with tab2:
         )
 
         st.divider()
+        st.subheader("📅 Buy / Sell Events in Date Range (From → To)")
+        st.caption(
+            "Pick the date range to analyse. Every downloaded snapshot date in between is compared with the snapshot "
+            "before it, so you can see each New Buy, Increase, Decrease and Full Sell inside the range."
+        )
+        dates_asc = sorted(snapshots.keys())
+        rg_from_col, rg_to_col = st.columns(2)
+        with rg_from_col:
+            range_from = st.selectbox(
+                "From Date",
+                dates_asc,
+                index=dates_asc.index(compare_date) if compare_date in dates_asc else 0,
+            )
+        with rg_to_col:
+            range_to = st.selectbox(
+                "To Date",
+                dates_asc,
+                index=dates_asc.index(selected_date) if selected_date in dates_asc else len(dates_asc) - 1,
+            )
+        if range_from > range_to:
+            range_from, range_to = range_to, range_from
+            st.warning("From Date was later than To Date, so the two dates were swapped.")
+
+        range_dates = [d for d in dates_asc if range_from <= d <= range_to]
+        range_action_order = ["🟢 New Buy", "📈 Increase (Buy)", "📉 Decrease (Sell)", "🔴 Full Sell (Removed)"]
+
+        def _slim_snapshot(df_s: pd.DataFrame, side: str) -> pd.DataFrame:
+            if df_s is None or df_s.empty or "Ticker" not in df_s.columns:
+                return pd.DataFrame(columns=["Ticker", f"Name_{side}", f"Sector_{side}", f"Shares_{side}"])
+            slim = pd.DataFrame({"Ticker": df_s["Ticker"].astype(str).str.strip().str.upper().values})
+            slim[f"Name_{side}"] = df_s["Name"].values if "Name" in df_s.columns else None
+            slim[f"Sector_{side}"] = df_s["Sector"].values if "Sector" in df_s.columns else None
+            slim[f"Shares_{side}"] = (
+                pd.to_numeric(df_s["Shares"], errors="coerce").values if "Shares" in df_s.columns else float("nan")
+            )
+            slim = slim[slim["Ticker"] != ""]
+            if stock_filter_tk:
+                slim = slim[slim["Ticker"] == stock_filter_tk]
+            return slim.drop_duplicates("Ticker")
+
+        range_event_frames: list[pd.DataFrame] = []
+        range_summary_rows: list[dict] = []
+        for i_r in range(1, len(range_dates)):
+            d_prev_r, d_curr_r = range_dates[i_r - 1], range_dates[i_r]
+            pair_r = pd.merge(
+                _slim_snapshot(snapshots[d_curr_r], "curr"),
+                _slim_snapshot(snapshots[d_prev_r], "prev"),
+                on="Ticker",
+                how="outer",
+            )
+            if pair_r.empty:
+                range_summary_rows.append({"Event Date": d_curr_r, "From Snapshot": d_prev_r, **{a_n: 0 for a_n in range_action_order}})
+                continue
+            pair_r["Shares_prev"] = pd.to_numeric(pair_r["Shares_prev"], errors="coerce")
+            pair_r["Shares_curr"] = pd.to_numeric(pair_r["Shares_curr"], errors="coerce")
+            sp_r, sc_r = pair_r["Shares_prev"], pair_r["Shares_curr"]
+            both_r = sp_r.notna() & sc_r.notna()
+            act_r = pd.Series("➖ Unchanged", index=pair_r.index)
+            act_r[sp_r.isna() & sc_r.notna()] = "🟢 New Buy"
+            act_r[sp_r.notna() & sc_r.isna()] = "🔴 Full Sell (Removed)"
+            act_r[both_r & (sc_r > sp_r)] = "📈 Increase (Buy)"
+            act_r[both_r & (sc_r < sp_r)] = "📉 Decrease (Sell)"
+            counts_r = act_r.value_counts()
+            range_summary_rows.append({
+                "Event Date": d_curr_r,
+                "From Snapshot": d_prev_r,
+                **{a_n: int(counts_r.get(a_n, 0)) for a_n in range_action_order},
+            })
+
+            keep_r = pair_r[act_r.isin(action_filter)].copy()
+            if keep_r.empty:
+                continue
+            keep_r["Action (Purchase / Sell)"] = act_r[keep_r.index]
+            keep_r["Event Date"] = d_curr_r
+            keep_r["From Snapshot"] = d_prev_r
+            keep_r["Name"] = keep_r["Name_curr"].fillna(keep_r["Name_prev"])
+            keep_r["Sector"] = keep_r["Sector_curr"].fillna(keep_r["Sector_prev"])
+            keep_r["Shares Change"] = (keep_r["Shares_curr"].fillna(0.0) - keep_r["Shares_prev"].fillna(0.0)).round(2)
+            keep_r["Shares Change (%)"] = (
+                ((keep_r["Shares_curr"] - keep_r["Shares_prev"]) / keep_r["Shares_prev"] * 100.0)
+                .where(keep_r["Shares_prev"] > 0)
+                .round(2)
+            )
+            range_event_frames.append(
+                keep_r[
+                    [
+                        "Event Date",
+                        "From Snapshot",
+                        "Ticker",
+                        "Name",
+                        "Sector",
+                        "Action (Purchase / Sell)",
+                        "Shares_prev",
+                        "Shares_curr",
+                        "Shares Change",
+                        "Shares Change (%)",
+                    ]
+                ].rename(columns={"Shares_prev": "Shares (From Snapshot)", "Shares_curr": "Shares (Event Date)"})
+            )
+
+        if len(range_dates) < 2:
+            st.info("Pick a From / To range that covers at least two downloaded snapshot dates to see events in between.")
+        else:
+            range_summary_df = pd.DataFrame(range_summary_rows)
+            rm1, rm2, rm3, rm4 = st.columns(4)
+            rm1.metric("🟢 New Buy (in range)", f"{float(range_summary_df[range_action_order[0]].sum()):,.2f}")
+            rm2.metric("📈 Increase (Buy) (in range)", f"{float(range_summary_df[range_action_order[1]].sum()):,.2f}")
+            rm3.metric("📉 Decrease (Sell) (in range)", f"{float(range_summary_df[range_action_order[2]].sum()):,.2f}")
+            rm4.metric("🔴 Full Sell (in range)", f"{float(range_summary_df[range_action_order[3]].sum()):,.2f}")
+            st.caption(
+                f"{range_from} → {range_to}: {len(range_dates)} snapshot date(s), {len(range_dates) - 1} interval(s) compared."
+            )
+
+            st.markdown("**Events Per Date**")
+            st.dataframe(
+                range_summary_df.sort_values("Event Date", ascending=False),
+                use_container_width=True,
+                hide_index=True,
+                column_config=_build_number_column_config(range_summary_df),
+            )
+
+            if range_event_frames:
+                range_events_df = pd.concat(range_event_frames, ignore_index=True)
+                if stock_search:
+                    range_events_df = range_events_df[
+                        range_events_df["Ticker"].astype(str).str.contains(stock_search, case=False, na=False)
+                        | range_events_df["Name"].astype(str).str.contains(stock_search, case=False, na=False)
+                    ]
+                range_events_df = (
+                    range_events_df.assign(_abs_change=range_events_df["Shares Change"].abs())
+                    .sort_values(["Event Date", "_abs_change"], ascending=[False, False])
+                    .drop(columns="_abs_change")
+                )
+                st.markdown("**All Buy / Sell Events in Range**")
+                st.dataframe(
+                    range_events_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=450,
+                    column_config=_build_number_column_config(range_events_df),
+                )
+            else:
+                st.info("No events match the selected Action filter inside this date range.")
+
+        st.divider()
         st.subheader("Price Graph (Filtered Stock Only)")
 
         all_snapshot_tickers = sorted({
@@ -2743,6 +2987,9 @@ with tab2:
             else all_snapshot_tickers
         )
 
+        if stock_filter_tk:
+            chart_candidates = [stock_filter_tk]
+
         if chart_candidates:
             c_pick, c_scope, c_style, c_rem = st.columns([2, 2, 2, 1])
             with c_pick:
@@ -2754,7 +3001,8 @@ with tab2:
                 )
             with c_scope:
                 only_comp_window = st.checkbox(
-                    f"Only {compare_date} → {selected_date}" if compare_date else "Only Selected Date",
+                    f"Only {range_from} → {range_to}" if range_from != range_to else "Only Selected Date",
+                    help="Checked: events only between From and To. Unchecked: every snapshot event inside the ~6 month chart window.",
                     value=True,
                     key=f"only_comp_window_{chosen_ticker}",
                 )
@@ -2784,8 +3032,8 @@ with tab2:
             fig_price, ev_table = build_investing_style_price_chart(
                 ticker=chosen_ticker,
                 snapshots_dict=snapshots,
-                selected_date=selected_date,
-                compare_date=compare_date,
+                selected_date=range_to,
+                compare_date=range_from if range_from != range_to else None,
                 only_filtered_comparison=only_comp_window,
                 chart_style=price_chart_style,
                 selected_actions=chart_actions,
