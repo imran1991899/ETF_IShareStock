@@ -1932,6 +1932,31 @@ def _render_plotly_with_cursor_price(fig: go.Figure, height: int = 520) -> None:
     hl.style.top = e.clientY + 'px';
   });
   gd.addEventListener('mouseleave', hide);
+
+  // Keep every buy/sell vertical line reaching the bottom of the graph after pan / zoom out
+  var shapes0 = (gd.layout && gd.layout.shapes) ? gd.layout.shapes : [];
+  if (shapes0.length) {
+    var baseLo = shapes0[0].y0;
+    var busy = false;
+    var syncLines = function () {
+      if (busy) { return; }
+      var ya = gd._fullLayout && gd._fullLayout.yaxis;
+      if (!ya || !ya.range) { return; }
+      var r0 = ya.range[0], r1 = ya.range[1];
+      var y0 = ya.autorange ? baseLo : Math.min(baseLo, r0 - 2 * Math.abs(r1 - r0));
+      var upd = {};
+      for (var i = 0; i < shapes0.length; i++) { upd['shapes[' + i + '].y0'] = y0; }
+      if (ya.autorange) { upd['yaxis.autorange'] = true; }
+      busy = true;
+      Promise.resolve(Plotly.relayout(gd, upd)).then(function () { busy = false; }, function () { busy = false; });
+    };
+    gd.on('plotly_relayout', function (ev) {
+      var keys = Object.keys(ev || {});
+      var hit = keys.some(function (k) { return k.indexOf('yaxis') === 0 || k === 'autosize'; });
+      if (hit) { syncLines(); }
+    });
+    syncLines();
+  }
 })();
 """
         html_out = fig.to_html(
@@ -1953,7 +1978,7 @@ def build_investing_style_price_chart(
     snapshots_dict: dict[str, pd.DataFrame],
     selected_date: str,
     compare_date: str | None = None,
-    lookback_days: int = 183,
+    lookback_days: int = 1826,
     chart_style: str = "Candlestick + Remarks",
     show_remarks: bool = True,
     only_filtered_comparison: bool = True,
@@ -2202,7 +2227,7 @@ def build_investing_style_price_chart(
                 x1=x_m,
                 y0=y_lo,
                 y1=y_m,
-                line=dict(color=cfg_e["color"], width=1.8),
+                line=dict(color=cfg_e["color"], width=2.4),
                 layer="below",
             )
 
@@ -2248,12 +2273,22 @@ def build_investing_style_price_chart(
                     showlegend=False,
                     marker=dict(
                         symbol="diamond",
-                        size=12,
-                        color=cfg_e["color"],
-                        line=dict(color="#facc15", width=2),
+                        size=14,
+                        color="#facc15",
+                        line=dict(color="#f59e0b", width=1.5),
                     ),
                     hovertext=grp["hover"],
                     hoverinfo="text",
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=grp["x"],
+                    y=grp["y"],
+                    mode="markers",
+                    showlegend=False,
+                    marker=dict(symbol="circle", size=5, color=cfg_e["color"]),
+                    hoverinfo="skip",
                 )
             )
 
@@ -2265,6 +2300,7 @@ def build_investing_style_price_chart(
         xaxis_rangeslider_visible=False,
         template="plotly_dark",
         hovermode="closest",
+        dragmode="pan",
         height=520,
         margin=dict(t=60, b=65, l=30, r=80),
         legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="left", x=0),
@@ -3023,20 +3059,13 @@ with tab2:
             chart_candidates = [stock_filter_tk]
 
         if chart_candidates:
-            c_pick, c_scope, c_style, c_rem = st.columns([2, 2, 2, 1])
+            c_pick, c_style, c_rem = st.columns([2, 2, 1])
             with c_pick:
                 chosen_ticker = st.selectbox(
                     "Filtered Stock",
                     chart_candidates,
                     index=0,
                     key=f"filtered_stock_pick_{search_q}",
-                )
-            with c_scope:
-                only_comp_window = st.checkbox(
-                    f"Only {range_from} → {range_to}" if range_from != range_to else "Only Selected Date",
-                    help="Checked: events only between From and To. Unchecked: every snapshot event inside the ~6 month chart window.",
-                    value=True,
-                    key=f"only_comp_window_{chosen_ticker}",
                 )
             with c_style:
                 price_chart_style = st.selectbox(
@@ -3066,7 +3095,7 @@ with tab2:
                 snapshots_dict=snapshots,
                 selected_date=range_to,
                 compare_date=range_from if range_from != range_to else None,
-                only_filtered_comparison=only_comp_window,
+                only_filtered_comparison=False,
                 chart_style=price_chart_style,
                 selected_actions=chart_actions,
                 show_remarks=show_chart_labels,
