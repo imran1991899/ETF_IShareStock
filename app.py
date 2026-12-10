@@ -1132,7 +1132,10 @@ def _compute_technical_signals_from_df(df: pd.DataFrame) -> dict:
                 trend_ok = False
             else:
                 cross_txt = "Tiada Crossover Baru"
-            cells[TECH_SIGNAL_COLS[3]] = f"{'✅' if trend_ok else '❌'}: {trend_lbl} | {cross_txt}"
+            # Sideways + Golden Cross -> neutral "↔️" icon (shown in orange) instead of ❌
+            is_sideways_golden = (not trend_ok) and trend_lbl.startswith("Sideways") and ev_kind == "golden"
+            ma_icon = "✅" if trend_ok else ("↔️ " if is_sideways_golden else "❌")
+            cells[TECH_SIGNAL_COLS[3]] = f"{ma_icon}: {trend_lbl} | {cross_txt}"
             checks[3] = bool(trend_ok)
     except Exception:
         pass
@@ -1814,7 +1817,7 @@ def fetch_watchlist_row_data(
                 _tc_s = str(_tc).strip()
                 if _tc_s.startswith("✅"):
                     tier_score += _tc_w
-                elif _tc_s.startswith("❌") and "N/A" not in _tc_s:
+                elif (_tc_s.startswith("❌") or _tc_s.startswith("↔️")) and "N/A" not in _tc_s:
                     tier_score -= _tc_w
 
             ev = float(_safe_float(info.get("enterpriseValue")) or _safe_float(nf_fb.get("ev")) or 0.0)
@@ -2779,6 +2782,57 @@ def _build_number_column_config(df: pd.DataFrame) -> dict:
     return {col: st.column_config.NumberColumn(col, format="%,.2f") for col in num_cols}
 
 
+def _apply_column_filters(df: pd.DataFrame, key_prefix: str, skip_cols=()) -> pd.DataFrame:
+    """Per-column filters for a table: pick columns, then filter each one.
+
+    Text columns: pick values (few unique values) or 'contains' search. Number columns: min / max.
+    Boolean columns: True / False. Returns the filtered DataFrame.
+    """
+    if df is None or df.empty:
+        return df
+    filterable = [c for c in df.columns if c not in skip_cols]
+    out = df
+    with st.expander("🔎 Filter Setiap Kolum (Column Filters)"):
+        chosen_cols = st.multiselect(
+            "Pilih kolum untuk ditapis",
+            filterable,
+            default=[],
+            key=f"{key_prefix}_filter_cols",
+        )
+        for col in chosen_cols:
+            k_base = f"{key_prefix}_flt_{col}"
+            ser_all = df[col]
+            if pd.api.types.is_bool_dtype(ser_all):
+                pick_b = st.selectbox(f"{col}", ["Semua", "True", "False"], key=k_base)
+                if pick_b != "Semua":
+                    out = out[out[col].astype(bool) == (pick_b == "True")]
+            elif pd.api.types.is_numeric_dtype(ser_all):
+                n_lo, n_hi = st.columns(2)
+                with n_lo:
+                    v_min = st.number_input(f"{col} — min", value=None, key=k_base + "_min")
+                with n_hi:
+                    v_max = st.number_input(f"{col} — max", value=None, key=k_base + "_max")
+                num_ser = pd.to_numeric(out[col], errors="coerce")
+                if v_min is not None:
+                    out = out[num_ser >= float(v_min)]
+                    num_ser = pd.to_numeric(out[col], errors="coerce")
+                if v_max is not None:
+                    out = out[num_ser <= float(v_max)]
+            else:
+                txt_all = ser_all.astype(str)
+                uniq = sorted(txt_all.dropna().unique().tolist())
+                if len(uniq) <= 25:
+                    picked = st.multiselect(f"{col}", uniq, default=[], key=k_base + "_pick")
+                    if picked:
+                        out = out[out[col].astype(str).isin(picked)]
+                else:
+                    needle = st.text_input(f"{col} — mengandungi (contains)", "", key=k_base + "_txt")
+                    if needle.strip():
+                        out = out[out[col].astype(str).str.contains(needle.strip(), case=False, na=False, regex=False)]
+        st.caption(f"Menunjukkan {len(out):,} / {len(df):,} baris")
+    return out
+
+
 WATCHLIST_FILE = os.path.join("data", "watchlist_checked.json")
 WATCH_COL = "⭐ Watch"
 
@@ -3123,7 +3177,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v18|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v19|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
@@ -3212,6 +3266,8 @@ with tab_watchlist:
                     return "color: #274e13; font-weight: bold;"
                 if s.startswith("❌"):
                     return "color: #990000; font-weight: bold;"
+                if s.startswith("↔️"):
+                    return "color: #e69138;"
                 return ""
 
             def _color_insider(val: str) -> str:
@@ -3358,6 +3414,11 @@ with tab_watchlist:
             "OpenInsider columns count the latest 100 insider filings (US SEC Form 4): Buy = purchase, Sell = sale, "
             "Change = option exercise / grant / tax / gift etc., Others = the rest. "
             f"ISWD columns show how many times and on which dates the holding changed, up to {selected_date}."
+        )
+        wl_view = _apply_column_filters(
+            wl_view,
+            key_prefix="wl_tbl",
+            skip_cols=("Nama Syarikat", "daily", "week", "month", "year", "5y"),
         )
         watched_set: set[str] = set(st.session_state.get("watchlist_checked", set()))
         wl_view = wl_view.copy()
