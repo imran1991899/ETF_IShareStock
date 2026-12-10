@@ -1219,6 +1219,97 @@ def _compute_technical_signals(ticker: str, yf_obj=None) -> dict:
         return _compute_technical_signals_from_df(pd.DataFrame())
 
 
+REAL_UPDT_COL = "Real updt"
+SUGGESTED_BUY_COL = "Cadangan Harga Beli (Suggested Buy)"
+
+_SUGGESTED_BUY_RE = re.compile(
+    r"USD\s*([\d,]+(?:\.\d+)?)\s*\((.*)\)\s*\|\s*Zon\s*([\d,]+(?:\.\d+)?)\s*[–-]\s*([\d,]+(?:\.\d+)?)\s*\|\s*SL\s*([\d,]+(?:\.\d+)?)"
+)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_live_price(ticker: str) -> float | None:
+    """Latest real market price (short cache of 60s so the 'Real updt' column stays fresh)."""
+    tk = str(ticker or "").strip().upper()
+    if not tk:
+        return None
+    for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            url = f"{host}/v8/finance/chart/{quote_plus(tk)}?range=1d&interval=1m"
+            resp = requests.get(url, headers=OPENINSIDER_HEADERS, timeout=10)
+            if resp.status_code != 200:
+                continue
+            res = ((resp.json() or {}).get("chart") or {}).get("result") or []
+            if not res:
+                continue
+            px_v = _safe_float((res[0].get("meta") or {}).get("regularMarketPrice"))
+            if px_v and px_v > 0:
+                return float(px_v)
+            closes = ((((res[0].get("indicators") or {}).get("quote") or [{}])[0]) or {}).get("close") or []
+            closes = [c for c in closes if c is not None]
+            if closes and _safe_float(closes[-1]):
+                return float(closes[-1])
+        except Exception:
+            continue
+    if yf is not None:
+        try:
+            t_obj = yf.Ticker(tk)
+            try:
+                fp = _safe_float(t_obj.fast_info.get("lastPrice"))
+                if fp and fp > 0:
+                    return float(fp)
+            except Exception:
+                pass
+            h_df = t_obj.history(period="5d")
+            if h_df is not None and not h_df.empty and "Close" in h_df.columns:
+                lc = _safe_float(h_df["Close"].dropna().iloc[-1])
+                if lc and lc > 0:
+                    return float(lc)
+        except Exception:
+            pass
+    return None
+
+
+def _build_real_update(suggested_cell, live_price) -> str:
+    """Compare the old 'Cadangan Harga Beli' with the real price now -> breakout / fall / maintain."""
+    cell = str(suggested_cell or "").strip()
+    m = _SUGGESTED_BUY_RE.search(cell)
+    if not m:
+        return "N/A (tiada cadangan harga beli)"
+    try:
+        buy = float(m.group(1).replace(",", ""))
+        reason = m.group(2).strip()
+        zone_lo = float(m.group(3).replace(",", ""))
+        zone_hi = float(m.group(4).replace(",", ""))
+        stop_loss = float(m.group(5).replace(",", ""))
+    except Exception:
+        return "N/A"
+
+    head = f"cdngn bfore: USD {buy:,.2f}"
+    if live_price is None or live_price <= 0:
+        return f"{head} |  status : tiada harga live"
+
+    atr_est = max((buy - stop_loss) / 1.5, 0.0)  # SL = buy - 1.5 x ATR
+    is_momentum = reason.startswith("Momentum Kuat")
+
+    if live_price <= stop_loss:
+        status = "fall | exit plan"
+    elif live_price < zone_lo:
+        status = "fall | bawah zon beli, jangan kejar / tunggu stabil"
+    elif live_price <= zone_hi:
+        status = "maintain | dalam zon beli"
+    elif is_momentum:
+        if live_price >= buy + 0.5 * atr_est:
+            status = "breakout | rugi tak beli"
+        else:
+            status = "maintain | masih dekat harga cadangan"
+    else:
+        status = "maintain | tunggu pullback ke zon beli"
+
+    return f"{head} |  status : {status} | now USD {live_price:,.2f}"
+
+
+
 @st.cache_data(ttl=1800)
 def fetch_watchlist_row_data(
     ticker: str,
@@ -2955,6 +3046,7 @@ with tab_watchlist:
         if run_wl_btn:
             fetch_watchlist_row_data.clear()
             fetch_cashflow_debt_metrics.clear()
+            fetch_live_price.clear()
         wl_rows = []
         wl_prog = st.progress(0.0)
         tot_wl = max(len(target_items), 1)
@@ -3046,7 +3138,19 @@ with tab_watchlist:
                     return "color: #990000; font-weight: bold;"
                 return ""
 
+            def _color_real_updt(val: str) -> str:
+                s_v = str(val)
+                if "status : fall" in s_v:
+                    return "background-color: #f4cccc; color: #990000; font-weight: bold;"
+                if "status : breakout" in s_v:
+                    return "background-color: #cfe2f3; color: #0b5394; font-weight: bold;"
+                if "status : maintain" in s_v:
+                    return "background-color: #d9ead3; color: #274e13; font-weight: bold;"
+                return ""
+
             styler = df_to_style.style
+            if REAL_UPDT_COL in df_to_style.columns:
+                styler = styler.map(_color_real_updt, subset=[REAL_UPDT_COL])
             if "Stock Health" in df_to_style.columns:
                 styler = styler.map(_color_health, subset=["Stock Health"])
             if "Tier Watchlist" in df_to_style.columns:
@@ -3103,6 +3207,18 @@ with tab_watchlist:
                 col_nm,
                 wl_tk_series.map(lambda t_k, k_n=key_nm: _fmt_iswd_events(iswd_ev_map.get(t_k, {}).get(k_n, []))),
             )
+
+        if SUGGESTED_BUY_COL in wl_view.columns:
+            from concurrent.futures import ThreadPoolExecutor
+
+            _live_tks = sorted({str(t_x).strip().upper() for t_x in wl_view["Ticker"].dropna()})
+            with ThreadPoolExecutor(max_workers=8) as _ex:
+                _live_map = dict(zip(_live_tks, _ex.map(fetch_live_price, _live_tks)))
+            _real_vals = [
+                _build_real_update(sb_v, _live_map.get(str(tk_v).strip().upper()))
+                for sb_v, tk_v in zip(wl_view[SUGGESTED_BUY_COL], wl_view["Ticker"])
+            ]
+            wl_view.insert(list(wl_view.columns).index(SUGGESTED_BUY_COL) + 1, REAL_UPDT_COL, _real_vals)
 
         wl_col_config = _build_number_column_config(wl_view)
         if "Nama Syarikat" in wl_view.columns:
