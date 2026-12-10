@@ -1570,16 +1570,16 @@ def fetch_watchlist_row_data(
     else:
         stock_health_summary = f"❌ LEMAH ({pass_cnt}/{tot_checks})"
 
-    if tier_score >= 4 and "SIHAT" in health_status and "Bullish" in tech_forecast:
+    if tier_score >= 7 and "SIHAT" in health_status and "Bullish" in tech_forecast:
         tier_label = "Tier 1A (Premium / Buy)"
         action_note = "Hold / Accumulate"
-    elif tier_score >= 2:
+    elif tier_score >= 5:
         tier_label = "Tier 1B (Pantau Rapat)"
         action_note = "Accumulate pada zon sokongan"
-    elif tier_score >= 0:
+    elif tier_score >= 2:
         tier_label = "Tier 2 (Sederhana)"
         action_note = "Pantau / Tunggu Breakout"
-    elif tier_score >= -2:
+    elif tier_score >= -7:
         tier_label = "Tier 3 (Pantau Jauh)"
         action_note = "Tunggu dasar / Elak kejar"
     else:
