@@ -844,6 +844,18 @@ TECH_SIGNAL_COLS = [
     "Volume & VWAP (Institutional)",
 ]
 
+# Priority of the scoring indicators (1st = highest score ... last = lowest score). Weights total 7.0.
+TECH_SIGNAL_PRIORITY = [
+    ("Moving Averages (Trend & Crossover)", 2.0),   # 1st - trend direction is the foundation
+    ("Volume & VWAP (Institutional)", 1.5),         # 2nd - institutional / smart-money confirmation
+    ("MACD (12,26,9)", 1.0),                        # 3rd - momentum & trend change
+    ("RSI (14)", 0.75),                             # 4th - momentum / overbought-oversold
+    ("Relative Volume (RVOL)", 0.75),               # 5th - current participation
+    ("ATR (14)", 0.5),                              # 6th - volatility / risk
+    ("Average Volume", 0.5),                        # 7th - liquidity
+]
+TECH_SIGNAL_WEIGHTS = dict(TECH_SIGNAL_PRIORITY)
+
 
 def _fetch_ohlcv_history(ticker: str, yf_obj=None, range_str: str = "2y") -> pd.DataFrame:
     df = pd.DataFrame()
@@ -1590,13 +1602,14 @@ def fetch_watchlist_row_data(
             tech_cells = tech_sig["cells"]
             suggested_buy_cell = tech_sig.get("buy_cell", "N/A")
             health_checks.extend(tech_sig["checks"])
-            # Tier score: pass +1, fail -1, no data (N/A) 0
-            for _tc in tech_cells.values():
+            # Tier score (weighted by priority): pass +weight, fail -weight, no data (N/A) 0
+            for _tc_name, _tc in tech_cells.items():
+                _tc_w = TECH_SIGNAL_WEIGHTS.get(_tc_name, 1.0)
                 _tc_s = str(_tc).strip()
                 if _tc_s.startswith("✅"):
-                    tier_score += 1
+                    tier_score += _tc_w
                 elif _tc_s.startswith("❌") and "N/A" not in _tc_s:
-                    tier_score -= 1
+                    tier_score -= _tc_w
 
             ev = float(_safe_float(info.get("enterpriseValue")) or _safe_float(nf_fb.get("ev")) or 0.0)
             if ev <= 0 and mcap_val > 0:
@@ -1683,13 +1696,13 @@ def fetch_watchlist_row_data(
         "Return on Equity (ROE)": roe_cell,
         "Price-to-Earnings (P/E) & PEG": pe_peg_cell,
         "Liquidity Ratios": liquidity_cell,
-        "Average Volume": tech_cells["Average Volume"],
+        "Moving Averages (Trend & Crossover)": tech_cells["Moving Averages (Trend & Crossover)"],
+        "Volume & VWAP (Institutional)": tech_cells["Volume & VWAP (Institutional)"],
+        "MACD (12,26,9)": tech_cells["MACD (12,26,9)"],
+        "RSI (14)": tech_cells["RSI (14)"],
         "Relative Volume (RVOL)": tech_cells["Relative Volume (RVOL)"],
         "ATR (14)": tech_cells["ATR (14)"],
-        "Moving Averages (Trend & Crossover)": tech_cells["Moving Averages (Trend & Crossover)"],
-        "RSI (14)": tech_cells["RSI (14)"],
-        "MACD (12,26,9)": tech_cells["MACD (12,26,9)"],
-        "Volume & VWAP (Institutional)": tech_cells["Volume & VWAP (Institutional)"],
+        "Average Volume": tech_cells["Average Volume"],
         "Cadangan Harga Beli (Suggested Buy)": suggested_buy_cell,
         "daily": daily_svg,
         "week": week_svg,
@@ -2466,7 +2479,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v15|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v16|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
