@@ -3576,27 +3576,118 @@ with tab2:
             show_cols.append("Market Value Change")
         show_cols = [c for c in show_cols if c in view_changes.columns]
 
-        changes_table = (
-            view_changes[show_cols]
-            .sort_values("Shares Change", key=lambda s: s.abs(), ascending=False)
-            .rename(
-                columns={
-                    "Name_display": "Name",
-                    "Sector_display": "Sector",
-                    "Shares_prev": f"Shares ({compare_date})",
-                    "Shares_curr": f"Shares ({selected_date})",
-                    "Weight (%)_prev": f"Weight ({compare_date})",
-                    "Weight (%)_curr": f"Weight ({selected_date})",
-                }
-            )
+        # ---- Per-date table: one Shares column per snapshot date, plus separate Δ value and Δ % columns
+        # ---- between every two consecutive dates, plus an in-cell graph of the movement.
+        st.markdown("**📆 Shares on Every Snapshot Date — change & % between each date + movement graph**")
+        _t2_all_dates = [d_t for d_t in sorted(snapshots.keys()) if d_t <= selected_date]
+        _t2_shown = st.multiselect(
+            "Dates to show (every date that has data)",
+            _t2_all_dates,
+            default=_t2_all_dates,
+            key="tab2_dates_cols",
         )
-        st.dataframe(
-            changes_table,
-            use_container_width=True,
-            hide_index=True,
-            height=450,
-            column_config=_build_number_column_config(changes_table),
-        )
+        _t2_shown = sorted(_t2_shown)
+
+        def _t2_shares_by_date(df_s: pd.DataFrame, d_s: str) -> pd.DataFrame:
+            if df_s is None or df_s.empty or "Ticker" not in df_s.columns or "Shares" not in df_s.columns:
+                return pd.DataFrame(columns=["Ticker", "Name", "Sector", d_s])
+            tmp_s = pd.DataFrame({
+                "Ticker": df_s["Ticker"].astype(str).str.strip().str.upper().values,
+                "Name": (df_s["Name"].astype(str).str.strip().values if "Name" in df_s.columns else ""),
+                "Sector": (df_s["Sector"].astype(str).values if "Sector" in df_s.columns else "-"),
+                "Shares": pd.to_numeric(df_s["Shares"], errors="coerce").values,
+            })
+            tmp_s = tmp_s[tmp_s["Ticker"] != ""]
+            grp_s = tmp_s.groupby(["Ticker", "Name"], as_index=False).agg(Sector=("Sector", "first"), Shares=("Shares", "sum"))
+            return grp_s.rename(columns={"Shares": d_s})
+
+        _t2_need_dates = sorted(set(_t2_all_dates) | {str(compare_date)})
+        wide_t2 = None
+        for d_t in _t2_need_dates:
+            part_t = _t2_shares_by_date(snapshots.get(d_t), d_t)
+            if wide_t2 is None:
+                wide_t2 = part_t
+            else:
+                wide_t2 = pd.merge(wide_t2, part_t, on=["Ticker", "Name"], how="outer", suffixes=("", "_dup"))
+                if "Sector_dup" in wide_t2.columns:
+                    wide_t2["Sector"] = wide_t2["Sector"].fillna(wide_t2["Sector_dup"])
+                    wide_t2 = wide_t2.drop(columns=["Sector_dup"])
+
+        if wide_t2 is None or wide_t2.empty:
+            st.info("No share data available for the per-date table.")
+        else:
+            wide_t2 = wide_t2.copy()
+            if stock_filter_tk:
+                wide_t2 = wide_t2[wide_t2["Ticker"] == stock_filter_tk]
+
+            # Action = selected date vs compare date (same logic as the summary cards above)
+            sp_t = wide_t2[str(compare_date)] if str(compare_date) in wide_t2.columns else pd.Series(float("nan"), index=wide_t2.index)
+            sc_t = wide_t2[str(selected_date)] if str(selected_date) in wide_t2.columns else pd.Series(float("nan"), index=wide_t2.index)
+            both_t = sp_t.notna() & sc_t.notna()
+            act_t = pd.Series("➖ Unchanged", index=wide_t2.index)
+            act_t[sp_t.isna() & sc_t.notna()] = "🟢 New Buy"
+            act_t[sp_t.notna() & sc_t.isna()] = "🔴 Full Sell (Removed)"
+            act_t[both_t & (sc_t > sp_t)] = "📈 Increase (Buy)"
+            act_t[both_t & (sc_t < sp_t)] = "📉 Decrease (Sell)"
+            wide_t2["Action (Purchase / Sell)"] = act_t
+            wide_t2["_abs_chg"] = (sc_t.fillna(0.0) - sp_t.fillna(0.0)).abs()
+
+            wide_t2 = wide_t2[wide_t2["Action (Purchase / Sell)"].isin(action_filter)]
+            if stock_search:
+                wide_t2 = wide_t2[
+                    wide_t2["Ticker"].astype(str).str.contains(stock_search, case=False, na=False)
+                    | wide_t2["Name"].astype(str).str.contains(stock_search, case=False, na=False)
+                ]
+            wide_t2 = wide_t2.sort_values("_abs_chg", ascending=False)
+
+            if wide_t2.empty or not _t2_shown:
+                st.info("No rows match the selected filters / dates.")
+            else:
+                changes_table = pd.DataFrame({
+                    "Ticker": wide_t2["Ticker"].values,
+                    "Name": wide_t2["Name"].values,
+                    "Sector": wide_t2["Sector"].values,
+                    "Action (Purchase / Sell)": wide_t2["Action (Purchase / Sell)"].values,
+                })
+                # In-cell graph: shares movement across the shown dates (not held = 0)
+                _spark_vals = (
+                    wide_t2[[d_t for d_t in _t2_shown]].fillna(0.0).astype(float).values.tolist()
+                    if all(d_t in wide_t2.columns for d_t in _t2_shown)
+                    else [[] for _ in range(len(wide_t2))]
+                )
+                changes_table["Movement Graph (Shares)"] = _spark_vals
+
+                prev_d_t = None
+                for d_t in _t2_shown:
+                    cur_ser = wide_t2[d_t].astype(float)
+                    changes_table[f"Shares ({d_t})"] = cur_ser.values
+                    if prev_d_t is not None:
+                        prv_ser = wide_t2[prev_d_t].astype(float)
+                        delta_ser = (cur_ser.fillna(0.0) - prv_ser.fillna(0.0)).where(cur_ser.notna() | prv_ser.notna())
+                        pct_ser = (delta_ser / prv_ser * 100.0).where(prv_ser > 0)
+                        changes_table[f"Δ Shares ({prev_d_t} → {d_t})"] = delta_ser.round(2).values
+                        changes_table[f"Δ % ({prev_d_t} → {d_t})"] = pct_ser.round(2).values
+                    prev_d_t = d_t
+
+                _t2_cfg = _build_number_column_config(changes_table)
+                _t2_cfg["Movement Graph (Shares)"] = st.column_config.LineChartColumn(
+                    "Movement Graph (Shares)",
+                    help="Shares held on each snapshot date shown below (left → right = oldest → newest).",
+                    width="medium",
+                )
+                for c_pct in [c_n for c_n in changes_table.columns if str(c_n).startswith("Δ %")]:
+                    _t2_cfg[c_pct] = st.column_config.NumberColumn(c_pct, format="%.2f%%")
+                st.dataframe(
+                    changes_table,
+                    use_container_width=True,
+                    hide_index=True,
+                    height=450,
+                    column_config=_t2_cfg,
+                )
+                st.caption(
+                    "Blank Shares = stock not held on that date. Δ Shares / Δ % compare each date with the snapshot date "
+                    "just before it (Δ % is blank when the earlier date held none). The graph plots shares across the dates shown."
+                )
 
         st.divider()
         st.subheader("📅 Buy / Sell Events in Date Range (From → To)")
