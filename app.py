@@ -843,19 +843,12 @@ def _fmt_short_money(val: float) -> str:
     return f"{sign}USD {av:,.0f}"
 
 
+INVESTING_CHART_URL = "https://www.investing.com/charts/live-charts"
+
+
 def _build_tradingview_url(ticker: str, exchange_hint: str = "") -> str:
-    tk_clean = ticker.strip().upper()
-    ex_up = (exchange_hint or "").strip().upper()
-    if "NASDAQ" in ex_up:
-        ex_code = "NASDAQ"
-    elif "NYSE" in ex_up:
-        ex_code = "NYSE"
-    elif "AMEX" in ex_up or "ARCA" in ex_up or "BATS" in ex_up:
-        ex_code = ex_up
-    else:
-        ex_code = "NASDAQ"
-    symbol_encoded = quote_plus(f"{ex_code}:{tk_clean}")
-    return f"https://www.tradingview.com/chart/?symbol={symbol_encoded}"
+    """Chart link for the 'Nama Syarikat' column (now Investing.com Live Charts instead of TradingView)."""
+    return INVESTING_CHART_URL
 
 
 TECH_SIGNAL_COLS = [
@@ -3484,6 +3477,116 @@ with tab_watchlist:
             if watch_changed:
                 st.session_state["watchlist_checked"] = watched_set
                 _save_watchlist_checked(watched_set)
+
+        # ---- Chart links: open Investing.com live charts in a full-screen sized window
+        try:
+            import streamlit.components.v1 as _cmp_fs
+
+            _cmp_fs.html(
+                """
+<script>
+(function () {
+  var URL_PREFIX = "https://www.investing.com/charts/live-charts";
+  function openFull(url) {
+    var w = screen.availWidth || 1920, h = screen.availHeight || 1080;
+    var feat = "popup=yes,left=0,top=0,width=" + w + ",height=" + h + ",resizable=yes,scrollbars=yes";
+    var win = window.top.__origOpen ? window.top.__origOpen.call(window.top, url, "iswd_chart_window", feat)
+                                    : window.open(url, "iswd_chart_window", feat);
+    try { if (win) { win.moveTo(0, 0); win.resizeTo(w, h); win.focus(); } } catch (e) {}
+    return win;
+  }
+  try {
+    var top_w = window.parent;
+    if (!top_w.__iswdChartPatched) {
+      top_w.__origOpen = top_w.open.bind(top_w);
+      top_w.open = function (url) {
+        if (url && String(url).indexOf(URL_PREFIX) === 0) { return openFull(String(url)); }
+        return top_w.__origOpen.apply(top_w, arguments);
+      };
+      top_w.__iswdChartPatched = true;
+    }
+  } catch (e) {}
+  window.__iswdOpenFull = openFull;
+})();
+</script>
+<button onclick="window.__iswdOpenFull('https://www.investing.com/charts/live-charts')"
+  style="padding:6px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;">
+  🖥️ Open Investing.com Chart (Full Window)
+</button>
+<span style="color:#94a3b8;font:12px Arial;margin-left:10px;">Selepas chart dibuka, tekan <b>Alt+Enter</b> untuk fullscreen penuh.</span>
+""",
+                height=48,
+            )
+        except Exception:
+            st.markdown(f"[🖥️ Open Investing.com Chart]({INVESTING_CHART_URL})")
+
+        # ---- Line chart: "Suggest price to enter level" based on the Cadangan Harga Beli (Suggested Buy) column
+        if SUGGESTED_BUY_COL in wl_view.columns and "Ticker" in wl_view.columns:
+            st.markdown("**📍 Suggest Price to Enter Level (berdasarkan Cadangan Harga Beli)**")
+            _sb_map: dict[str, str] = {}
+            for _tk_sb, _cell_sb in zip(wl_view["Ticker"].astype(str).str.strip().str.upper(), wl_view[SUGGESTED_BUY_COL]):
+                if _SUGGESTED_BUY_RE.search(str(_cell_sb or "")):
+                    _sb_map[_tk_sb] = str(_cell_sb)
+            if not _sb_map:
+                st.info("Tiada cadangan harga beli yang sah untuk dilukis pada graf.")
+            else:
+                _sb_pick = st.selectbox("Pilih saham untuk graf level masuk", sorted(_sb_map.keys()), key="wl_enter_level_pick")
+                _m_sb = _SUGGESTED_BUY_RE.search(_sb_map[_sb_pick])
+                _buy_sb = float(_m_sb.group(1).replace(",", ""))
+                _why_sb = _m_sb.group(2).strip()
+                _zlo_sb = float(_m_sb.group(3).replace(",", ""))
+                _zhi_sb = float(_m_sb.group(4).replace(",", ""))
+                _sl_sb = float(_m_sb.group(5).replace(",", ""))
+
+                _hist_sb = pd.DataFrame()
+                try:
+                    _yo = yf.Ticker(_sb_pick) if yf is not None else None
+                    _hist_sb = _fetch_ohlcv_history(_sb_pick, _yo, "1y")
+                except Exception:
+                    _hist_sb = pd.DataFrame()
+
+                fig_sb = go.Figure()
+                if _hist_sb is not None and not _hist_sb.empty and "Close" in _hist_sb.columns:
+                    _x_sb = pd.to_datetime(_hist_sb.index, errors="coerce")
+                    try:
+                        _x_sb = _x_sb.tz_localize(None)
+                    except Exception:
+                        pass
+                    if isinstance(_hist_sb.index, pd.RangeIndex):
+                        _x_sb = list(range(len(_hist_sb)))
+                    fig_sb.add_trace(
+                        go.Scatter(
+                            x=_x_sb,
+                            y=_hist_sb["Close"].astype(float),
+                            mode="lines",
+                            name=f"{_sb_pick} Close",
+                            line=dict(color="#3b82f6", width=2),
+                        )
+                    )
+                fig_sb.add_hrect(y0=_zlo_sb, y1=_zhi_sb, fillcolor="#22c55e", opacity=0.15, line_width=0)
+                fig_sb.add_hline(
+                    y=_buy_sb,
+                    line=dict(color="#facc15", width=2.4, dash="dash"),
+                    annotation_text=f"Suggest price to enter level: USD {_buy_sb:,.2f} ({_why_sb})",
+                    annotation_position="top left",
+                    annotation_font=dict(color="#facc15", size=12),
+                )
+                fig_sb.add_hline(
+                    y=_sl_sb,
+                    line=dict(color="#ef4444", width=1.6, dash="dot"),
+                    annotation_text=f"SL {_sl_sb:,.2f}",
+                    annotation_position="bottom left",
+                    annotation_font=dict(color="#ef4444", size=11),
+                )
+                fig_sb.update_layout(
+                    title=f"{_sb_pick} — Suggest price to enter level (Zon {_zlo_sb:,.2f}–{_zhi_sb:,.2f})",
+                    template="plotly_dark",
+                    height=420,
+                    margin=dict(t=60, b=40, l=30, r=60),
+                    yaxis=dict(side="right", tickformat=",.2f"),
+                    showlegend=False,
+                )
+                st.plotly_chart(fig_sb, use_container_width=True)
 
         with st.expander("💾 Backup / Restore Watchlist Saya"):
             st.download_button(
