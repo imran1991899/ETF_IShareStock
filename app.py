@@ -2967,7 +2967,32 @@ def _hold_rerun() -> None:
     (st.rerun if hasattr(st, "rerun") else st.experimental_rerun)()
 
 
-def _render_holdings_dashboard(name_map: dict, watch_syms: list) -> None:
+def _hold_chart_link(sym: str, label: str, sb_cell: str = "") -> None:
+    """Clickable name that opens the same full-window chart as the 'Nama Syarikat' column."""
+    from html import escape as _h_esc
+    import streamlit.components.v1 as _cmp_hl
+
+    qs = f"?iswd_tk={quote_plus(str(sym))}&iswd_nm={quote_plus(str(label))}"
+    m_hl = _SUGGESTED_BUY_RE.search(str(sb_cell or ""))
+    if m_hl:
+        _g = lambda i: m_hl.group(i).replace(",", "")
+        qs += f"&iswd_buy={_g(1)}&iswd_lo={_g(3)}&iswd_hi={_g(4)}&iswd_sl={_g(5)}"
+    url_hl = f"{INVESTING_CHART_URL}{qs}"
+    _cmp_hl.html(
+        f"""<a href="#" id="hl" style="color:#60a5fa;text-decoration:underline;font:600 14px Arial,sans-serif;cursor:pointer;">{_h_esc(str(label))}</a>
+<script>
+document.getElementById("hl").onclick = function (e) {{
+  e.preventDefault();
+  var u = {json.dumps(url_hl)};
+  try {{ window.parent.open(u, "_blank"); }} catch (x) {{ window.open(u, "_blank"); }}
+  return false;
+}};
+</script>""",
+        height=34,
+    )
+
+
+def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | None = None) -> None:
     """'My Watchlists / holding' style dashboard: summary, add position, Holdings + Transactions tabs."""
     msg_h = st.session_state.pop("_hold_msg", None)
     txs = _load_holdings()
@@ -3050,71 +3075,47 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list) -> None:
             if not rows_h:
                 st.caption("No position yet — add your first BUY above. Charts show your buy remarks once a position exists.")
             else:
-                df_h = pd.DataFrame(rows_h)
-                try:
-                    sty = df_h.style.format({
-                        "Amount": lambda v: f"{v:,.0f}" if abs(v - round(v)) < 1e-9 else f"{v:,.4f}",
-                        "Avg Price": "{:,.2f}", "Current Price": "{:,.2f}", "Market Value": "${:,.0f}",
-                        "Daily P/L": "${:,.0f}", "Net P/L %": "{:+.2f}%", "Net P/L": "${:+,.0f}",
-                    })
-                    _map_fn = getattr(sty, "map", None) or sty.applymap
-                    sty = _map_fn(
-                        lambda v: "color:#16a34a;font-weight:700" if v > 0 else ("color:#dc2626;font-weight:700" if v < 0 else ""),
-                        subset=["Daily P/L", "Net P/L %", "Net P/L"],
-                    )
-                    show_h = sty
-                except Exception:
-                    show_h = df_h
-                try:
-                    st.dataframe(show_h, use_container_width=True, hide_index=True)
-                except TypeError:
-                    st.dataframe(show_h, width="stretch", hide_index=True)
+                _hw = [2.3, 0.9, 0.7, 0.9, 1.0, 1.1, 1.2, 1.0, 1.0, 1.0, 1.0]
+                _hh = ["Name", "Symbol", "Type", "Amount", "Avg Price", "Current Price", "Market Value",
+                       "Daily P/L", "Net P/L %", "Net P/L", "Delete"]
+                for c_hd, t_hd in zip(st.columns(_hw), _hh):
+                    c_hd.markdown(f"**{t_hd}**")
+
+                def _pl_html(txt: str, val: float) -> str:
+                    col_pl = "#16a34a" if val > 0 else ("#dc2626" if val < 0 else "#cbd5e1")
+                    return f"<span style='color:{col_pl};font-weight:700'>{txt}</span>"
+
+                for row_x in rows_h:
+                    try:
+                        cols_x = st.columns(_hw, vertical_alignment="center")
+                    except TypeError:
+                        cols_x = st.columns(_hw)
+                    sym_x = row_x["Symbol"]
+                    with cols_x[0]:
+                        _hold_chart_link(sym_x, str(row_x["Name"]), (sb_map or {}).get(sym_x, ""))
+                    cols_x[1].markdown(sym_x)
+                    cols_x[2].markdown(row_x["Type"])
+                    amt_x = row_x["Amount"]
+                    cols_x[3].markdown(f"{amt_x:,.0f}" if abs(amt_x - round(amt_x)) < 1e-9 else f"{amt_x:,.4f}")
+                    cols_x[4].markdown(f"{row_x['Avg Price']:,.2f}")
+                    cols_x[5].markdown(f"{row_x['Current Price']:,.2f}")
+                    cols_x[6].markdown(f"${row_x['Market Value']:,.0f}")
+                    cols_x[7].markdown(_pl_html(f"${row_x['Daily P/L']:,.0f}", row_x["Daily P/L"]), unsafe_allow_html=True)
+                    cols_x[8].markdown(_pl_html(f"{row_x['Net P/L %']:+.2f}%", row_x["Net P/L %"]), unsafe_allow_html=True)
+                    cols_x[9].markdown(_pl_html(f"${row_x['Net P/L']:+,.0f}", row_x["Net P/L"]), unsafe_allow_html=True)
+                    with cols_x[10]:
+                        if st.button("🗑️ Delete", key=f"hold_del_{sym_x}", help=f"Delete the {sym_x} holding (all its transactions)"):
+                            kept_txs = [t_d for t_d in txs if t_d["symbol"] != sym_x]
+                            if _save_holdings(kept_txs):
+                                st.session_state["_hold_msg"] = (
+                                    f"Deleted holding {sym_x} ({len(txs) - len(kept_txs)} transaction(s) removed)."
+                                )
+                                _hold_rerun()
+                            else:
+                                st.error("Could not save the holdings file (data/holdings.json).")
             if st.button("🔄 Refresh prices", key="hold_refresh"):
                 _hold_quote.clear()
                 _hold_rerun()
-
-            # ---- Delete a holding (removes every transaction of the chosen symbol) / delete everything
-            if txs:
-                st.markdown("**🗑️ Delete Holding**")
-                _del_syms = sorted({t_d["symbol"] for t_d in txs})
-                dl1, dl2, dl3 = st.columns([2, 1.4, 1.2])
-                with dl1:
-                    del_pick = st.selectbox(
-                        "Symbol to delete (removes all its BUY / SELL transactions)",
-                        _del_syms,
-                        key="hold_del_pick",
-                    )
-                with dl2:
-                    st.write("")
-                    del_confirm = st.checkbox("Yes, delete it", key="hold_del_confirm")
-                with dl3:
-                    st.write("")
-                    del_one = st.button("🗑️ Delete Holding", key="hold_del_btn", use_container_width=True)
-                if del_one:
-                    if not del_confirm:
-                        st.warning("Tick 'Yes, delete it' first to confirm.")
-                    else:
-                        kept_txs = [t_d for t_d in txs if t_d["symbol"] != del_pick]
-                        if _save_holdings(kept_txs):
-                            st.session_state["_hold_msg"] = (
-                                f"Deleted holding {del_pick} ({len(txs) - len(kept_txs)} transaction(s) removed)."
-                            )
-                            _hold_rerun()
-                        else:
-                            st.error("Could not save the holdings file (data/holdings.json).")
-
-                da1, da2 = st.columns([1.6, 3.4])
-                with da1:
-                    del_all_confirm = st.checkbox("Yes, delete ALL holdings", key="hold_delall_confirm")
-                with da2:
-                    if st.button("🗑️ Delete ALL Holdings", key="hold_delall_btn"):
-                        if not del_all_confirm:
-                            st.warning("Tick 'Yes, delete ALL holdings' first to confirm.")
-                        elif _save_holdings([]):
-                            st.session_state["_hold_msg"] = "All holdings deleted."
-                            _hold_rerun()
-                        else:
-                            st.error("Could not save the holdings file (data/holdings.json).")
         with t_tx:
             st.caption("Edit or delete rows, then press Save. (Type: BUY / SELL)")
             tx_df = pd.DataFrame({
@@ -4850,7 +4851,13 @@ with tab_watchlist:
                     if "#" in _s_h:
                         _hold_names[str(_tk_h or "").strip().upper()] = _unq_h(_s_h.split("#", 1)[1])
             _hold_syms = sorted({str(t_h).strip().upper() for t_h in wl_df["Ticker"].dropna()}) if "Ticker" in wl_df.columns else []
-            _render_holdings_dashboard(_hold_names, _hold_syms)
+            _hold_sb: dict[str, str] = {}
+            if SUGGESTED_BUY_COL in wl_df.columns and "Ticker" in wl_df.columns:
+                _hold_sb = {
+                    str(t_sb).strip().upper(): str(c_sb)
+                    for t_sb, c_sb in zip(wl_df["Ticker"], wl_df[SUGGESTED_BUY_COL])
+                }
+            _render_holdings_dashboard(_hold_names, _hold_syms, _hold_sb)
         except Exception as _e_hold:
             st.warning(f"Holdings dashboard could not be shown: {_e_hold}")
 
