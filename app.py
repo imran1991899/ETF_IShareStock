@@ -3072,6 +3072,49 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list) -> None:
             if st.button("🔄 Refresh prices", key="hold_refresh"):
                 _hold_quote.clear()
                 _hold_rerun()
+
+            # ---- Delete a holding (removes every transaction of the chosen symbol) / delete everything
+            if txs:
+                st.markdown("**🗑️ Delete Holding**")
+                _del_syms = sorted({t_d["symbol"] for t_d in txs})
+                dl1, dl2, dl3 = st.columns([2, 1.4, 1.2])
+                with dl1:
+                    del_pick = st.selectbox(
+                        "Symbol to delete (removes all its BUY / SELL transactions)",
+                        _del_syms,
+                        key="hold_del_pick",
+                    )
+                with dl2:
+                    st.write("")
+                    del_confirm = st.checkbox("Yes, delete it", key="hold_del_confirm")
+                with dl3:
+                    st.write("")
+                    del_one = st.button("🗑️ Delete Holding", key="hold_del_btn", use_container_width=True)
+                if del_one:
+                    if not del_confirm:
+                        st.warning("Tick 'Yes, delete it' first to confirm.")
+                    else:
+                        kept_txs = [t_d for t_d in txs if t_d["symbol"] != del_pick]
+                        if _save_holdings(kept_txs):
+                            st.session_state["_hold_msg"] = (
+                                f"Deleted holding {del_pick} ({len(txs) - len(kept_txs)} transaction(s) removed)."
+                            )
+                            _hold_rerun()
+                        else:
+                            st.error("Could not save the holdings file (data/holdings.json).")
+
+                da1, da2 = st.columns([1.6, 3.4])
+                with da1:
+                    del_all_confirm = st.checkbox("Yes, delete ALL holdings", key="hold_delall_confirm")
+                with da2:
+                    if st.button("🗑️ Delete ALL Holdings", key="hold_delall_btn"):
+                        if not del_all_confirm:
+                            st.warning("Tick 'Yes, delete ALL holdings' first to confirm.")
+                        elif _save_holdings([]):
+                            st.session_state["_hold_msg"] = "All holdings deleted."
+                            _hold_rerun()
+                        else:
+                            st.error("Could not save the holdings file (data/holdings.json).")
         with t_tx:
             st.caption("Edit or delete rows, then press Save. (Type: BUY / SELL)")
             tx_df = pd.DataFrame({
