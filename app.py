@@ -3662,19 +3662,24 @@ _POPUP_CROSSHAIR_JS = r"""
       var fl = gd._fullLayout;
       if (!fl || !fl.xaxis || !fl.yaxis) { return; }
       var xa = fl.xaxis, y1 = fl.yaxis, y2 = fl.yaxis2;
+      var yAxes = [];
+      for (var kk in fl) { if (/^yaxis\d*$/.test(kk) && fl[kk] && fl[kk]._length) { yAxes.push(fl[kk]); } }
       var r = gd.getBoundingClientRect();
       var px = e.clientX - r.left, py = e.clientY - r.top;
       var left = xa._offset, right = xa._offset + xa._length;
       var top = y1._offset;
-      var bottom = y2 ? (y2._offset + y2._length) : (y1._offset + y1._length);
+      var bottom = y1._offset + y1._length;
+      for (var qq = 0; qq < yAxes.length; qq++) { bottom = Math.max(bottom, yAxes[qq]._offset + yAxes[qq]._length); }
       if (px < left || px > right || py < top || py > bottom) { hideAll(); return; }
       vl.style.display = 'block'; vl.style.left = e.clientX + 'px';
       vl.style.top = (r.top + top) + 'px'; vl.style.height = (bottom - top) + 'px';
       hl.style.display = 'block'; hl.style.top = e.clientY + 'px';
       hl.style.left = (r.left + left) + 'px'; hl.style.width = (right - left) + 'px';
       var ya = null, big = false;
-      if (py >= y1._offset && py <= y1._offset + y1._length) { ya = y1; }
-      else if (y2 && py >= y2._offset && py <= y2._offset + y2._length) { ya = y2; big = true; }
+      for (var q2 = 0; q2 < yAxes.length; q2++) {
+        var a2 = yAxes[q2];
+        if (py >= a2._offset && py <= a2._offset + a2._length) { ya = a2; big = (a2 === y2); break; }
+      }
       if (ya && ya.range) {
         var val = ya.range[1] - ((py - ya._offset) / ya._length) * (ya.range[1] - ya.range[0]);
         yt.textContent = fmtY(val, big); yt.style.display = 'block';
@@ -3826,6 +3831,141 @@ def _popup_add_my_trades(fig: go.Figure, pdf: pd.DataFrame, trades: list[dict], 
         )
 
 
+# ---------------------------------------------------------------------------------------------
+# Popup chart: the 11 watchlist-table elements + 10 extra indicators (every one has a show / hide button)
+# ---------------------------------------------------------------------------------------------
+_POPUP_TBL_MAP = [
+    ("Moving Averages (Trend & Crossover)", "Moving Averages"),
+    ("Debt / Equity", "Debt / Equity"),
+    ("Return on Equity (ROE)", "ROE"),
+    ("Volume & VWAP (Institutional)", "Volume & VWAP"),
+    ("Price-to-Earnings (P/E) & PEG", "P/E & PEG"),
+    ("MACD (12,26,9)", "MACD"),
+    ("Liquidity Ratios", "Liquidity"),
+    ("RSI (14)", "RSI"),
+    ("Relative Volume (RVOL)", "RVOL"),
+    ("ATR (14)", "ATR"),
+    ("Average Volume", "Avg Volume"),
+]
+_POPUP_EXT_OPTS = [
+    "Bollinger Bands", "EMA 9 / 21", "52W High / Low", "Fibonacci", "Pivot Points",
+    "Ichimoku Cloud", "Donchian Channel", "Parabolic SAR", "Supertrend", "Stochastic",
+]
+
+
+@st.cache_resource(show_spinner=False)
+def _popup_indicator_store() -> dict:
+    # shared (all sessions) store: ticker -> {table column: cell text}; filled when the watchlist table is built
+    return {}
+
+
+def _popup_indicators(pdf: pd.DataFrame) -> dict:
+    import numpy as np
+
+    c = pd.to_numeric(pdf["close"], errors="coerce").astype(float)
+    h = pd.to_numeric(pdf["high"], errors="coerce").astype(float)
+    l = pd.to_numeric(pdf["low"], errors="coerce").astype(float)
+    v = pd.to_numeric(pdf["volume"], errors="coerce").fillna(0.0).astype(float)
+    out: dict = {}
+
+    out["sma20"] = c.rolling(20).mean()
+    out["sma50"] = c.rolling(50).mean()
+    out["sma200"] = c.rolling(200).mean()
+    out["ema9"] = c.ewm(span=9, adjust=False).mean()
+    out["ema21"] = c.ewm(span=21, adjust=False).mean()
+
+    tp = (h + l + c) / 3.0
+    v20 = v.rolling(20).sum()
+    out["vwap20"] = (tp * v).rolling(20).sum() / v20.where(v20 > 0)
+
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    sig = macd.ewm(span=9, adjust=False).mean()
+    out["macd"], out["macd_sig"], out["macd_hist"] = macd, sig, macd - sig
+
+    delta = c.diff()
+    gain = delta.clip(lower=0.0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0.0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rsi = 100.0 - 100.0 / (1.0 + gain / loss.replace(0.0, np.nan))
+    out["rsi"] = rsi.where(~((loss == 0.0) & (gain > 0.0)), 100.0)
+
+    prev_c = c.shift(1)
+    tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+    out["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    out["avgvol50"] = v.rolling(50).mean()
+    out["rvol"] = v / v.shift(1).rolling(50).mean().replace(0.0, np.nan)
+
+    bb_mid = c.rolling(20).mean()
+    bb_sd = c.rolling(20).std(ddof=0)
+    out["bb_mid"], out["bb_up"], out["bb_lo"] = bb_mid, bb_mid + 2.0 * bb_sd, bb_mid - 2.0 * bb_sd
+
+    out["dc_up"], out["dc_lo"] = h.rolling(20).max(), l.rolling(20).min()
+
+    tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2.0
+    kijun = (h.rolling(26).max() + l.rolling(26).min()) / 2.0
+    out["ich_tenkan"], out["ich_kijun"] = tenkan, kijun
+    out["ich_a"] = ((tenkan + kijun) / 2.0).shift(26)
+    out["ich_b"] = ((h.rolling(52).max() + l.rolling(52).min()) / 2.0).shift(26)
+
+    hh14, ll14 = h.rolling(14).max(), l.rolling(14).min()
+    k_raw = 100.0 * (c - ll14) / (hh14 - ll14).replace(0.0, np.nan)
+    out["stoch_k"] = k_raw.rolling(3).mean()
+    out["stoch_d"] = out["stoch_k"].rolling(3).mean()
+
+    n = len(c)
+    hv, lv, cv = h.values, l.values, c.values
+
+    # Parabolic SAR (0.02 / 0.02 / 0.20)
+    psar = np.full(n, np.nan)
+    p_bull = np.zeros(n, dtype=bool)
+    if n >= 3:
+        bull, af, ep, cur = True, 0.02, hv[0], lv[0]
+        psar[0], p_bull[0] = cur, True
+        for i in range(1, n):
+            cur = cur + af * (ep - cur)
+            if bull:
+                cur = min(cur, lv[i - 1], lv[i - 2] if i >= 2 else lv[i - 1])
+                if lv[i] < cur:
+                    bull, cur, ep, af = False, ep, lv[i], 0.02
+                elif hv[i] > ep:
+                    ep, af = hv[i], min(af + 0.02, 0.2)
+            else:
+                cur = max(cur, hv[i - 1], hv[i - 2] if i >= 2 else hv[i - 1])
+                if hv[i] > cur:
+                    bull, cur, ep, af = True, ep, hv[i], 0.02
+                elif lv[i] < ep:
+                    ep, af = lv[i], min(af + 0.02, 0.2)
+            psar[i], p_bull[i] = cur, bull
+    out["psar_bull"] = pd.Series(np.where(p_bull, psar, np.nan), index=pdf.index)
+    out["psar_bear"] = pd.Series(np.where(~p_bull, psar, np.nan), index=pdf.index)
+
+    # Supertrend (ATR 10, multiplier 3)
+    atr10 = tr.ewm(alpha=1 / 10, adjust=False).mean().values
+    hl2 = (hv + lv) / 2.0
+    ub, lb = hl2 + 3.0 * atr10, hl2 - 3.0 * atr10
+    fub, flb = ub.copy(), lb.copy()
+    st_v = np.full(n, np.nan)
+    st_up = np.zeros(n, dtype=bool)
+    if n >= 2:
+        st_v[0] = fub[0]
+        for i in range(1, n):
+            fub[i] = ub[i] if (ub[i] < fub[i - 1] or cv[i - 1] > fub[i - 1]) else fub[i - 1]
+            flb[i] = lb[i] if (lb[i] > flb[i - 1] or cv[i - 1] < flb[i - 1]) else flb[i - 1]
+            if st_up[i - 1]:
+                if cv[i] >= flb[i]:
+                    st_up[i], st_v[i] = True, flb[i]
+                else:
+                    st_up[i], st_v[i] = False, fub[i]
+            else:
+                if cv[i] <= fub[i]:
+                    st_up[i], st_v[i] = False, fub[i]
+                else:
+                    st_up[i], st_v[i] = True, flb[i]
+    out["st_bull"] = pd.Series(np.where(st_up, st_v, np.nan), index=pdf.index)
+    out["st_bear"] = pd.Series(np.where(~st_up, st_v, np.nan), index=pdf.index)
+    return out
+
+
 _popup_tk = st.query_params.get("iswd_chart")
 if _popup_tk:
     import streamlit.components.v1 as _cmp_popup
@@ -3881,7 +4021,7 @@ if _popup_tk:
         ".stApp p,.stApp span,.stApp strong{color:#e2e8f0;}"
         "[data-testid='stPlotlyChart'],[data-testid='stPlotlyChart'] > div,"
         "[data-testid='stPlotlyChart'] .js-plotly-plot,[data-testid='stPlotlyChart'] .plot-container,"
-        "[data-testid='stPlotlyChart'] .svg-container{height:calc(100vh - 132px) !important;}"
+        "[data-testid='stPlotlyChart'] .svg-container{height:calc(100vh - 250px) !important;}"
         "</style>",
         unsafe_allow_html=True,
     )
@@ -3968,8 +4108,72 @@ document.getElementById("fs").onclick = function () {
             height=42,
         )
 
+    # ---- element buttons: the 11 watchlist-table elements + 10 extra indicators (click = show / hide on the chart)
+    _TBL_SHORT = [s_n for _f_n, s_n in _POPUP_TBL_MAP]
+    if "iswd_pop_tbl" not in st.session_state:
+        st.session_state["iswd_pop_tbl"] = list(_TBL_SHORT)
+    if "iswd_pop_ext" not in st.session_state:
+        st.session_state["iswd_pop_ext"] = []
+    if "iswd_pop_sb" not in st.session_state:
+        st.session_state["iswd_pop_sb"] = True
+
+    def _pop_set_all(on: bool) -> None:
+        st.session_state["iswd_pop_tbl"] = list(_TBL_SHORT) if on else []
+        st.session_state["iswd_pop_ext"] = list(_POPUP_EXT_OPTS) if on else []
+        st.session_state["iswd_pop_sb"] = bool(on)
+
+    def _pop_pick(label: str, options: list, key: str) -> list:
+        if hasattr(st, "pills"):
+            try:
+                got = st.pills(label, options, selection_mode="multi", key=key)
+                return list(got or [])
+            except Exception:
+                pass
+        return list(st.multiselect(label, options, key=key) or [])
+
+    with _hdr_l:
+        _b1, _b2, _b3 = st.columns([1.6, 1, 1])
+        with _b1:
+            st.checkbox("📍 Suggested Buy levels", key="iswd_pop_sb")
+        with _b2:
+            st.button("✅ Show all", key="iswd_pop_show_all", on_click=_pop_set_all, args=(True,), use_container_width=True)
+        with _b3:
+            st.button("🚫 Hide all", key="iswd_pop_hide_all", on_click=_pop_set_all, args=(False,), use_container_width=True)
+    _pc_l, _pc_r = st.columns([1.25, 1])
+    with _pc_l:
+        _sel_tbl = _pop_pick("📊 Table elements (11) — click to show / hide on the chart", _TBL_SHORT, "iswd_pop_tbl")
+    with _pc_r:
+        _sel_ext = _pop_pick("➕ Extra indicators (10)", _POPUP_EXT_OPTS, "iswd_pop_ext")
+    _show_sb = bool(st.session_state.get("iswd_pop_sb", True))
+
+    # text of the table cells (same values as the watchlist table) for the chosen table elements
+    _pop_cells: dict = {}
+    if _sel_tbl:
+        _pop_cells = dict(_popup_indicator_store().get(_popup_tk) or {})
+        if not _pop_cells:
+            try:
+                with st.spinner("Loading the table indicators..."):
+                    _row_f = fetch_watchlist_row_data(_popup_tk, _popup_nm, "-", "-", 0.0, 0.0, None, False)
+                _pop_cells = {f_n: str(_row_f.get(f_n, "")) for f_n, _sn in _POPUP_TBL_MAP}
+                _popup_indicator_store()[_popup_tk] = dict(_pop_cells)
+            except Exception:
+                _pop_cells = {}
+    _ind = _popup_indicators(_pdf)
+    _x_all = _pdf["time"]
+
+    _sub_list = [k_s for k_s in ("MACD", "RSI", "RVOL", "ATR") if k_s in _sel_tbl]
+    if "Stochastic" in _sel_ext:
+        _sub_list.append("Stochastic")
+    _prow = {k_s: 3 + i_s for i_s, k_s in enumerate(_sub_list)}
+    _n_rows = 2 + len(_sub_list)
+    _rh_raw = [1.0, 0.22] + [0.2] * len(_sub_list)
+    _row_h = [x_r / sum(_rh_raw) for x_r in _rh_raw]
+
     # ---- candlestick + volume
-    _fig_p = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.80, 0.20], vertical_spacing=0.02)
+    _fig_p = make_subplots(
+        rows=_n_rows, cols=1, shared_xaxes=True, row_heights=_row_h,
+        vertical_spacing=0.02 if _n_rows <= 4 else 0.012,
+    )
     _fig_p.add_trace(
         go.Candlestick(
             x=_pdf["time"], open=_pdf["open"], high=_pdf["high"], low=_pdf["low"], close=_pdf["close"],
@@ -4000,13 +4204,13 @@ document.getElementById("fs").onclick = function () {
             bgcolor="rgba(15,23,42,0.72)", borderpad=1,
         )
 
-    if _lv.get("buy"):
+    if _show_sb and _lv.get("buy"):
         _popup_hline(_lv["buy"], "#facc15", 2.4, "dash", f"Suggested Buy {_lv['buy']:,.2f}", 13, True)
-    if _lv.get("lo"):
+    if _show_sb and _lv.get("lo"):
         _popup_hline(_lv["lo"], "#22c55e", 1.5, "dot", f"Zon Low {_lv['lo']:,.2f}", 11, False)
-    if _lv.get("hi"):
+    if _show_sb and _lv.get("hi"):
         _popup_hline(_lv["hi"], "#22c55e", 1.5, "dot", f"Zon High {_lv['hi']:,.2f}", 11, True)
-    if _lv.get("sl"):
+    if _show_sb and _lv.get("sl"):
         _popup_hline(_lv["sl"], "#ef4444", 1.6, "dot", f"SL {_lv['sl']:,.2f}", 11, False)
 
     # ---- my position: average buy price, current price and the % change between them
@@ -4046,6 +4250,209 @@ document.getElementById("fs").onclick = function () {
     _fig_p.update_yaxes(range=[_y_lo - _pad, _y_hi + _pad], side="right", tickformat=",.2f", row=1, col=1)
     _vmax_w = float(_pw["volume"].max() or 0)
     _fig_p.update_yaxes(side="right", range=[0, _vmax_w * 1.1 if _vmax_w > 0 else 1], row=2, col=1)
+
+    # ---- draw the chosen table elements / extra indicators
+    _last_t = _x_all.iloc[-1]
+
+    def _pop_yref(row: int) -> str:
+        return "y" if row == 1 else f"y{row}"
+
+    def _pop_lastv(ser, fmt: str = "{:,.2f}") -> str:
+        s_ok = ser.dropna()
+        return fmt.format(float(s_ok.iloc[-1])) if not s_ok.empty else "n/a"
+
+    def _pop_line(row: int, ser, name: str, colr: str, width: float = 1.4, dash=None, label: bool = True,
+                  hover: bool = True, **kw) -> None:
+        ln = dict(color=colr, width=width)
+        if dash:
+            ln["dash"] = dash
+        hv = dict(hovertemplate=name + ": %{y:,.2f}<extra></extra>") if hover else dict(hoverinfo="skip")
+        _fig_p.add_trace(
+            go.Scatter(x=_x_all, y=ser, mode="lines", name=name, showlegend=False, line=ln, **hv, **kw),
+            row=row, col=1,
+        )
+        if label:
+            s_ok = ser.dropna()
+            if not s_ok.empty:
+                _fig_p.add_annotation(
+                    x=_last_t, y=float(s_ok.iloc[-1]), xref="x", yref=_pop_yref(row), text=name, showarrow=False,
+                    xanchor="left", xshift=4, font=dict(size=10, color=colr),
+                )
+
+    def _pop_panel_label(row: int, txt: str) -> None:
+        _fig_p.add_annotation(
+            xref="x domain", yref=f"{_pop_yref(row)} domain", x=0.004, y=0.97, xanchor="left", yanchor="top",
+            showarrow=False, text=txt, font=dict(size=11, color="#94a3b8"),
+        )
+        _fig_p.update_yaxes(side="right", row=row, col=1)
+
+    def _pop_soft_hline(price: float, colr: str, txt: str, left: bool = False, dash: str = "dot",
+                        width: float = 1.1) -> None:
+        _fig_p.add_hline(y=price, row=1, col=1, line=dict(color=colr, width=width, dash=dash))
+        _fig_p.add_annotation(
+            x=0.003 if left else 0.998, xref="x domain", xanchor="left" if left else "right",
+            y=price, yref="y", yanchor="bottom", text=txt, showarrow=False,
+            font=dict(color=colr, size=10), bgcolor="rgba(15,23,42,0.6)", borderpad=1,
+        )
+
+    # ===== table elements =====
+    if "Moving Averages" in _sel_tbl:
+        _pop_line(1, _ind["sma20"], "SMA 20", "#facc15")
+        _pop_line(1, _ind["sma50"], "SMA 50", "#38bdf8")
+        _pop_line(1, _ind["sma200"], "SMA 200", "#c4b5fd", 1.8)
+        _d50 = _ind["sma50"] - _ind["sma200"]
+        _d50p = _d50.shift(1)
+        for _msk, _nm_c, _col_c, _sym_c in (
+            ((_d50p <= 0) & (_d50 > 0), "Golden Cross 50/200", "#facc15", "star"),
+            ((_d50p >= 0) & (_d50 < 0), "Death Cross 50/200", "#ef4444", "x"),
+        ):
+            if bool(_msk.any()):
+                _fig_p.add_trace(
+                    go.Scatter(
+                        x=_x_all[_msk], y=_ind["sma50"][_msk], mode="markers", name=_nm_c, showlegend=False,
+                        marker=dict(symbol=_sym_c, size=13, color=_col_c, line=dict(color="#0f172a", width=1)),
+                        hovertemplate=_nm_c + "<br>%{x}<extra></extra>",
+                    ),
+                    row=1, col=1,
+                )
+    if "Volume & VWAP" in _sel_tbl:
+        _pop_line(1, _ind["vwap20"], "VWAP 20", "#fb923c", 1.6)
+    if "Avg Volume" in _sel_tbl:
+        _pop_line(2, _ind["avgvol50"], "Avg Vol 50", "#fbbf24", 1.6)
+    if "MACD" in _prow:
+        _r_m = _prow["MACD"]
+        _hist_m = _ind["macd_hist"]
+        _fig_p.add_trace(
+            go.Bar(
+                x=_x_all, y=_hist_m, name="MACD Hist", showlegend=False,
+                marker_color=[
+                    "rgba(148,163,184,0.3)" if pd.isna(v_h) else ("rgba(34,197,94,0.6)" if v_h >= 0 else "rgba(239,68,68,0.6)")
+                    for v_h in _hist_m
+                ],
+                hovertemplate="Hist: %{y:,.2f}<extra></extra>",
+            ),
+            row=_r_m, col=1,
+        )
+        _pop_line(_r_m, _ind["macd"], "MACD", "#38bdf8", 1.3, label=False)
+        _pop_line(_r_m, _ind["macd_sig"], "Signal", "#f97316", 1.3, label=False)
+        _pop_panel_label(_r_m, f"<b>MACD (12,26,9)</b>  {_pop_lastv(_ind['macd'])} / {_pop_lastv(_ind['macd_sig'])}")
+    if "RSI" in _prow:
+        _r_r = _prow["RSI"]
+        _pop_line(_r_r, _ind["rsi"], "RSI", "#a78bfa", 1.5, label=False)
+        _fig_p.add_hline(y=70, row=_r_r, col=1, line=dict(color="#ef4444", width=1, dash="dot"))
+        _fig_p.add_hline(y=30, row=_r_r, col=1, line=dict(color="#22c55e", width=1, dash="dot"))
+        _fig_p.update_yaxes(range=[0, 100], row=_r_r, col=1)
+        _pop_panel_label(_r_r, f"<b>RSI (14)</b>  {_pop_lastv(_ind['rsi'], '{:.1f}')}")
+    if "RVOL" in _prow:
+        _r_v = _prow["RVOL"]
+        _rv = _ind["rvol"]
+        _fig_p.add_trace(
+            go.Bar(
+                x=_x_all, y=_rv, name="RVOL", showlegend=False,
+                marker_color=[
+                    "rgba(148,163,184,0.3)" if pd.isna(v_r) else (
+                        "rgba(249,115,22,0.8)" if v_r >= 2.0 else ("rgba(250,204,21,0.7)" if v_r >= 1.5 else (
+                            "rgba(34,197,94,0.6)" if v_r >= 1.0 else "rgba(100,116,139,0.55)"))
+                    )
+                    for v_r in _rv
+                ],
+                hovertemplate="RVOL: %{y:,.2f}x<extra></extra>",
+            ),
+            row=_r_v, col=1,
+        )
+        _fig_p.add_hline(y=1.0, row=_r_v, col=1, line=dict(color="#94a3b8", width=1, dash="dot"))
+        _fig_p.add_hline(y=2.0, row=_r_v, col=1, line=dict(color="#f97316", width=1, dash="dot"))
+        _pop_panel_label(_r_v, f"<b>RVOL</b>  {_pop_lastv(_rv, '{:.2f}x')}")
+    if "ATR" in _prow:
+        _r_a = _prow["ATR"]
+        _pop_line(_r_a, _ind["atr"], "ATR 14", "#fbbf24", 1.5, label=False)
+        _atr_last = _ind["atr"].dropna()
+        _atr_pct = (float(_atr_last.iloc[-1]) / float(_last_p["close"]) * 100.0) if (not _atr_last.empty and float(_last_p["close"]) > 0) else None
+        _pop_panel_label(
+            _r_a, f"<b>ATR (14)</b>  {_pop_lastv(_ind['atr'])}" + (f" ({_atr_pct:.1f}% of price)" if _atr_pct is not None else "")
+        )
+
+    # ===== extra indicators =====
+    if "Bollinger Bands" in _sel_ext:
+        _pop_line(1, _ind["bb_up"], "BB Upper", "#94a3b8", 1.0, label=False)
+        _pop_line(1, _ind["bb_lo"], "BB Lower", "#94a3b8", 1.0, label=False, fill="tonexty", fillcolor="rgba(148,163,184,0.10)")
+        _pop_line(1, _ind["bb_mid"], "BB Mid (20)", "#94a3b8", 1.0, dash="dot", label=False)
+    if "EMA 9 / 21" in _sel_ext:
+        _pop_line(1, _ind["ema9"], "EMA 9", "#2dd4bf", 1.3)
+        _pop_line(1, _ind["ema21"], "EMA 21", "#84cc16", 1.3)
+    if "52W High / Low" in _sel_ext:
+        _m52 = _x_all >= (_last_t - pd.Timedelta(days=365))
+        _hi52 = float(_pdf.loc[_m52, "high"].max())
+        _lo52 = float(_pdf.loc[_m52, "low"].min())
+        _pop_soft_hline(_hi52, "#f59e0b", f"52W High {_hi52:,.2f}", dash="dash", width=1.4)
+        _pop_soft_hline(_lo52, "#38bdf8", f"52W Low {_lo52:,.2f}", dash="dash", width=1.4)
+    if "Fibonacci" in _sel_ext:
+        _fh, _fl = float(_pw["high"].max()), float(_pw["low"].min())
+        for _lv_f in (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0):
+            _pf = _fh - _lv_f * (_fh - _fl)
+            _pop_soft_hline(_pf, "#fcd34d", f"Fib {_lv_f * 100:.1f}%  {_pf:,.2f}", left=True)
+    if "Pivot Points" in _sel_ext and len(_pdf) >= 2:
+        _pv = _pdf.iloc[-2]
+        _ph, _pl, _pc = float(_pv["high"]), float(_pv["low"]), float(_pv["close"])
+        _pp = (_ph + _pl + _pc) / 3.0
+        for _nm_p, _val_p, _col_p in (
+            ("R2", _pp + (_ph - _pl), "#f87171"), ("R1", 2 * _pp - _pl, "#f87171"), ("Pivot", _pp, "#e2e8f0"),
+            ("S1", 2 * _pp - _ph, "#4ade80"), ("S2", _pp - (_ph - _pl), "#4ade80"),
+        ):
+            _pop_soft_hline(_val_p, _col_p, f"{_nm_p} {_val_p:,.2f}", left=True, dash="dashdot")
+    if "Ichimoku Cloud" in _sel_ext:
+        _pop_line(1, _ind["ich_tenkan"], "Tenkan 9", "#38bdf8", 1.0, label=False)
+        _pop_line(1, _ind["ich_kijun"], "Kijun 26", "#f87171", 1.0, label=False)
+        _pop_line(1, _ind["ich_a"], "Senkou A", "#22c55e", 0.8, label=False)
+        _pop_line(1, _ind["ich_b"], "Senkou B", "#ef4444", 0.8, label=False, fill="tonexty", fillcolor="rgba(148,163,184,0.12)")
+    if "Donchian Channel" in _sel_ext:
+        _pop_line(1, _ind["dc_up"], "Donchian High 20", "#22d3ee", 1.0, label=False)
+        _pop_line(1, _ind["dc_lo"], "Donchian Low 20", "#22d3ee", 1.0, label=False, fill="tonexty", fillcolor="rgba(34,211,238,0.06)")
+    if "Parabolic SAR" in _sel_ext:
+        for _k_p, _nm_p, _col_p in (("psar_bull", "SAR up", "#22c55e"), ("psar_bear", "SAR down", "#ef4444")):
+            _ser_p = _ind[_k_p]
+            _msk_p = _ser_p.notna()
+            if bool(_msk_p.any()):
+                _fig_p.add_trace(
+                    go.Scatter(
+                        x=_x_all[_msk_p], y=_ser_p[_msk_p], mode="markers", name=_nm_p, showlegend=False,
+                        marker=dict(size=3.5, color=_col_p), hovertemplate=_nm_p + ": %{y:,.2f}<extra></extra>",
+                    ),
+                    row=1, col=1,
+                )
+    if "Supertrend" in _sel_ext:
+        _pop_line(1, _ind["st_bull"], "Supertrend up", "#22c55e", 2.0, label=False)
+        _pop_line(1, _ind["st_bear"], "Supertrend down", "#ef4444", 2.0, label=False)
+    if "Stochastic" in _prow:
+        _r_s = _prow["Stochastic"]
+        _pop_line(_r_s, _ind["stoch_k"], "%K", "#38bdf8", 1.3, label=False)
+        _pop_line(_r_s, _ind["stoch_d"], "%D", "#f97316", 1.3, label=False)
+        _fig_p.add_hline(y=80, row=_r_s, col=1, line=dict(color="#ef4444", width=1, dash="dot"))
+        _fig_p.add_hline(y=20, row=_r_s, col=1, line=dict(color="#22c55e", width=1, dash="dot"))
+        _fig_p.update_yaxes(range=[0, 100], row=_r_s, col=1)
+        _pop_panel_label(_r_s, f"<b>Stochastic (14,3,3)</b>  %K {_pop_lastv(_ind['stoch_k'], '{:.1f}')} / %D {_pop_lastv(_ind['stoch_d'], '{:.1f}')}")
+
+    # ===== info box: the same text as the watchlist table for every chosen table element =====
+    if _sel_tbl:
+        _info_lines: list[str] = []
+        for _f_n, _s_n in _POPUP_TBL_MAP:
+            if _s_n not in _sel_tbl:
+                continue
+            _cell = str(_pop_cells.get(_f_n, "") or "").strip()
+            if not _cell or _cell.lower() == "nan":
+                _info_lines.append(f"<span style='color:#94a3b8'>▫ <b>{_s_n}</b> · n/a</span>")
+                continue
+            _icon, _sep, _rest = _cell.partition(":")
+            if not _sep:
+                _icon, _rest = "", _cell
+            _icon, _rest = _icon.strip(), _rest.strip()[:64]
+            _col_i = "#4ade80" if _icon.startswith("✅") else ("#f87171" if _icon.startswith("❌") else ("#fb923c" if _icon.startswith("↔") else "#cbd5e1"))
+            _info_lines.append(f"<span style='color:{_col_i}'>{_icon} <b>{_s_n}</b> · {_rest}</span>")
+        _fig_p.add_annotation(
+            xref="paper", yref="paper", x=0.004, y=0.88, xanchor="left", yanchor="top", align="left", showarrow=False,
+            text="<br>".join(_info_lines), font=dict(size=11, color="#e2e8f0"),
+            bgcolor="rgba(15,23,42,0.80)", bordercolor="rgba(148,163,184,0.35)", borderwidth=1, borderpad=4,
+        )
 
     # ---- ISWD holdings: Increase / Decrease (Buy / Sell) / New Buy / Full Sell -> line + marker + remark
     try:
@@ -4471,6 +4878,15 @@ with tab_watchlist:
         st.session_state["watchlist_cache"][wl_cache_key] = pd.DataFrame(wl_rows)
 
     wl_df = st.session_state["watchlist_cache"].get(wl_cache_key, pd.DataFrame())
+    try:
+        _ind_store = _popup_indicator_store()
+        if not wl_df.empty and "Ticker" in wl_df.columns:
+            for _i_s, _r_s in wl_df.iterrows():
+                _ind_store[str(_r_s.get("Ticker", "")).strip().upper()] = {
+                    f_n: str(_r_s.get(f_n, "")) for f_n, _sn in _POPUP_TBL_MAP
+                }
+    except Exception:
+        pass
 
     if not wl_df.empty and "Stock Health" in wl_df.columns and "Tier Watchlist" in wl_df.columns:
         f_col1, f_col2, f_col3 = st.columns([2, 2, 2])
