@@ -4256,6 +4256,18 @@ document.getElementById("fs").onclick = function () {
     if _show_sb and _lv.get("sl"):
         _popup_hline(_lv["sl"], "#ef4444", 1.6, "dot", f"SL {_lv['sl']:,.2f}", 11, False)
 
+    # ---- pre-market line (orange) when pre-market data exists, otherwise the last price line
+    try:
+        _pm_data = fetch_premarket_data(_popup_tk, _premarket_slot())
+    except Exception:
+        _pm_data = None
+    if _pm_data and float(_pm_data.get("pre") or 0) > 0:
+        _pm_px = float(_pm_data["pre"])
+        _popup_hline(_pm_px, "#fb923c", 1.1, "dash", f"Pre-market - {_pm_px:,.2f}", 12, True)
+    else:
+        _lp_px = float(_last_p["close"])
+        _popup_hline(_lp_px, "#cbd5e1", 1.1, "dash", f"Last price - {_lp_px:,.2f}", 12, True)
+
     # ---- my position: average buy price, current price and the % change between them
     if _my_pos and _my_pos.get("avg"):
         _my_avg = float(_my_pos["avg"])
