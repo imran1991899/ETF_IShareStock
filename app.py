@@ -2928,16 +2928,21 @@ def _qp_float(name: str) -> float | None:
 # ---------------------------------------------------------------------------------------------
 # Popup chart extras: timeframe switch, crosshair, live market state, ISWD Increase/Decrease events
 # ---------------------------------------------------------------------------------------------
-# label -> candle interval + how much history to load.  "1d" is the default = 1.5 years of daily candles.
-# (Edit "days" / "interval" here if you want a different meaning for a button.)
+# label -> candle interval, history to load, and the window that is shown first.
+# History is loaded from 2019-01-01 (pan / zoom out, or use the "View" box, to see it).
+# Yahoo only keeps ~730 days of hourly candles, so "1h" can not go back to 2019.
+_POPUP_SINCE = pd.Timestamp("2019-01-01")
+_POPUP_DAYS_2019 = int((pd.Timestamp.now().normalize() - _POPUP_SINCE).days) + 10
 _POPUP_TF = {
-    "1h": {"interval": "1h", "days": 548, "intraday": True},     # hourly candles, 1.5y (Yahoo max = 730d)
-    "1d": {"interval": "1d", "days": 548, "intraday": False},    # daily candles, 1.5y  (DEFAULT)
-    "1w": {"interval": "1wk", "days": 1095, "intraday": False},  # weekly candles, 3y
-    "1m": {"interval": "1mo", "days": 3650, "intraday": False},  # monthly candles, 10y
-    "1y": {"interval": "1d", "days": 365, "intraday": False},    # last 1 year (daily candles)
-    "5y": {"interval": "1wk", "days": 1826, "intraday": False},  # last 5 years (weekly candles)
+    "1h": {"interval": "1h", "days": 720, "view_days": 548, "recent_days": 5, "intraday": True},
+    "1d": {"interval": "1d", "days": _POPUP_DAYS_2019, "view_days": 548, "recent_days": 10, "intraday": False},   # DEFAULT view = 1.5y
+    "1w": {"interval": "1wk", "days": _POPUP_DAYS_2019, "view_days": 1095, "recent_days": 21, "intraday": False},
+    "1m": {"interval": "1mo", "days": _POPUP_DAYS_2019, "view_days": 0, "recent_days": 70, "intraday": False},    # 0 = everything
+    "1y": {"interval": "1d", "days": _POPUP_DAYS_2019, "view_days": 365, "recent_days": 10, "intraday": False},
+    "5y": {"interval": "1wk", "days": _POPUP_DAYS_2019, "view_days": 1826, "recent_days": 21, "intraday": False},
 }
+# "View" box: how much of the loaded history is shown (None = the timeframe's own default, 0 = everything)
+_POPUP_VIEWS = {"Auto": None, "3M": 91, "6M": 183, "1Y": 365, "2Y": 730, "5Y": 1826, "All": 0}
 _POPUP_LIVE_REFRESH_SEC = 15      # refresh speed while the market is open
 _POPUP_IDLE_REFRESH_SEC = 60      # while closed: re-check every 60s so it goes live by itself at the open
 
@@ -3228,6 +3233,10 @@ _POPUP_CROSSHAIR_JS = r"""
   var hl = mk('iswd_cx_h', BASE + 'z-index:9998;height:0;border-top:1px dashed #94a3b8;');
   var yt = mk('iswd_cx_y', TAG);
   var xt = mk('iswd_cx_x', TAG);
+  // measure tool (Shift + drag): box + info label
+  var mbox = mk('iswd_ms_box', BASE + 'z-index:9997;box-sizing:border-box;border:1px solid #2962ff;background:rgba(41,98,255,0.18);');
+  var minfo = mk('iswd_ms_info', BASE + 'z-index:9999;color:#fff;font:600 12px Arial,sans-serif;padding:5px 10px;border-radius:4px;text-align:center;line-height:1.4;box-shadow:0 2px 6px rgba(0,0,0,.5);white-space:nowrap;');
+
   function hideAll() { vl.style.display = 'none'; hl.style.display = 'none'; yt.style.display = 'none'; xt.style.display = 'none'; }
   function fmtY(v, big) {
     if (big) {
@@ -3239,7 +3248,108 @@ _POPUP_CROSSHAIR_JS = r"""
     }
     return v.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
   }
+  function fmtVol(v) {
+    var a = Math.abs(v);
+    if (a >= 1e9) { return (v / 1e9).toFixed(2) + 'B'; }
+    if (a >= 1e6) { return (v / 1e6).toFixed(2) + 'M'; }
+    if (a >= 1e3) { return (v / 1e3).toFixed(1) + 'K'; }
+    return String(Math.round(v));
+  }
+  function fmtDur(ms) {
+    var a = Math.abs(ms);
+    if (INTRA) {
+      var h = a / 3600000;
+      if (h < 24) { return (Math.round(h * 10) / 10) + 'h'; }
+      var d = Math.floor(h / 24), rh = Math.round(h - d * 24);
+      return d + 'd' + (rh ? ' ' + rh + 'h' : '');
+    }
+    var days = Math.round(a / 86400000);
+    var s = days + (days === 1 ? ' day' : ' days');
+    if (days >= 365) { s += ' (~' + (days / 365.25).toFixed(1) + ' years)'; }
+    else if (days >= 60) { s += ' (~' + (days / 30.44).toFixed(1) + ' months)'; }
+    return s;
+  }
+  function toMs(v) {
+    if (typeof v === 'number') { return v; }
+    var t = Date.parse(String(v).replace(' ', 'T'));
+    return isNaN(t) ? NaN : t;
+  }
+  function candleMs(gd) {
+    var cd = gd.data && gd.data[0];
+    if (!cd || !cd.x) { return []; }
+    if (gd.__iswdMsSrc === cd.x && gd.__iswdMs) { return gd.__iswdMs; }
+    var out = new Array(cd.x.length);
+    for (var i = 0; i < cd.x.length; i++) { out[i] = toMs(cd.x[i]); }
+    gd.__iswdMsSrc = cd.x; gd.__iswdMs = out;
+    return out;
+  }
+  function nearest(ms, t) {
+    var lo = 0, hi = ms.length - 1;
+    while (lo < hi) { var mid = (lo + hi) >> 1; if (ms[mid] < t) { lo = mid + 1; } else { hi = mid; } }
+    if (lo > 0 && Math.abs(ms[lo - 1] - t) <= Math.abs(ms[lo] - t)) { lo = lo - 1; }
+    return lo;
+  }
+
+  // ---------------- measure state ----------------
+  var M = {state: 'idle', a: null, b: null, moved: false, sx: 0, sy: 0};
+  function hideMeasure() { mbox.style.display = 'none'; minfo.style.display = 'none'; }
+  function clearMeasure() { M.state = 'idle'; M.a = null; M.b = null; hideMeasure(); }
+
+  function pointFromEvent(gd, e) {
+    var fl = gd._fullLayout; if (!fl || !fl.xaxis || !fl.yaxis || !fl.yaxis.range) { return null; }
+    var xa = fl.xaxis, y1 = fl.yaxis, r = gd.getBoundingClientRect();
+    var px = Math.min(Math.max(e.clientX - r.left, xa._offset), xa._offset + xa._length);
+    var py = Math.min(Math.max(e.clientY - r.top, y1._offset), y1._offset + y1._length);
+    var raw = null;
+    try { raw = xa.p2d(px - xa._offset); } catch (err) { raw = null; }
+    var t = toMs(raw);
+    var ms = candleMs(gd);
+    if (!ms.length || isNaN(t)) { return null; }
+    var i = nearest(ms, t);
+    var p = y1.range[1] - ((py - y1._offset) / y1._length) * (y1.range[1] - y1.range[0]);
+    return {i: i, t: ms[i], s: gd.data[0].x[i], p: p};
+  }
+
+  function drawMeasure(gd) {
+    if (M.state === 'idle' || !M.a || !M.b) { hideMeasure(); return; }
+    var fl = gd._fullLayout; if (!fl || !fl.xaxis || !fl.yaxis || !fl.yaxis.range) { return; }
+    var xa = fl.xaxis, y1 = fl.yaxis, r = gd.getBoundingClientRect();
+    var span = y1.range[1] - y1.range[0];
+    function X(pt) { return r.left + xa._offset + xa.d2p(pt.s); }
+    function Y(pt) { return r.top + y1._offset + ((y1.range[1] - pt.p) / span) * y1._length; }
+    var xa1 = X(M.a), xb1 = X(M.b), ya1 = Y(M.a), yb1 = Y(M.b);
+    var left = Math.min(xa1, xb1), top = Math.min(ya1, yb1);
+    var w = Math.abs(xb1 - xa1), h = Math.abs(yb1 - ya1);
+    var up = M.b.p >= M.a.p;
+    var col = up ? '#2962ff' : '#ef4444';
+    mbox.style.display = 'block';
+    mbox.style.left = left + 'px'; mbox.style.top = top + 'px';
+    mbox.style.width = w + 'px'; mbox.style.height = h + 'px';
+    mbox.style.borderColor = col;
+    mbox.style.background = up ? 'rgba(41,98,255,0.18)' : 'rgba(239,68,68,0.18)';
+
+    var delta = M.b.p - M.a.p;
+    var pct = M.a.p ? (delta / M.a.p) * 100 : 0;
+    var i0 = Math.min(M.a.i, M.b.i), i1 = Math.max(M.a.i, M.b.i);
+    var bars = i1 - i0;
+    var vol = 0, vd = gd.data[1];
+    if (vd && vd.y) { for (var k = i0; k <= i1; k++) { vol += Number(vd.y[k]) || 0; } }
+    var sg = delta >= 0 ? '+' : '';
+    minfo.innerHTML = '<div style="font-size:13px">' + sg + delta.toFixed(2) + ' (' + sg + pct.toFixed(2) + '%)</div>' +
+      '<div style="font-weight:400">' + bars + ' bars, ' + fmtDur(M.b.t - M.a.t) + '</div>' +
+      '<div style="font-weight:400">Vol ' + fmtVol(vol) + '</div>';
+    minfo.style.background = col;
+    minfo.style.display = 'block';
+    var iw = minfo.offsetWidth, ih = minfo.offsetHeight;
+    var lx = left + w / 2 - iw / 2;
+    var ly = up ? (top - ih - 8) : (top + h + 8);
+    if (ly < r.top + 2) { ly = top + h + 8; }
+    minfo.style.left = Math.max(r.left + 2, lx) + 'px';
+    minfo.style.top = ly + 'px';
+  }
+
   function attach(gd) {
+    // ---- crosshair
     function move(e) {
       var fl = gd._fullLayout;
       if (!fl || !fl.xaxis || !fl.yaxis) { return; }
@@ -3274,18 +3384,74 @@ _POPUP_CROSSHAIR_JS = r"""
         xt.style.left = (e.clientX - xt.offsetWidth / 2) + 'px';
       } else { xt.style.display = 'none'; }
     }
-    gd.__iswdMove = move; gd.__iswdLeave = hideAll; gd.__iswdOwner = ME;
+
+    // ---- measure tool: Shift + drag (or Shift + click, move, click)
+    function trackMove(e) {
+      var pt = pointFromEvent(gd, e); if (!pt) { return; }
+      M.b = pt;
+      if (M.state === 'drag' && (Math.abs(e.clientX - M.sx) > 3 || Math.abs(e.clientY - M.sy) > 3)) { M.moved = true; }
+      drawMeasure(gd);
+    }
+    function stopTrack() {
+      D.removeEventListener('mousemove', trackMove, true);
+      D.removeEventListener('mouseup', trackUp, true);
+    }
+    function trackUp() {
+      if (M.state !== 'drag') { return; }
+      if (M.moved) { M.state = 'done'; stopTrack(); }
+      else { M.state = 'follow'; D.removeEventListener('mouseup', trackUp, true); }   // click mode: follow the mouse until the next click
+    }
+    function down(e) {
+      if (e.button !== 0) { return; }
+      var fl = gd._fullLayout; if (!fl || !fl.xaxis || !fl.yaxis) { return; }
+      var xa = fl.xaxis, y1 = fl.yaxis, r = gd.getBoundingClientRect();
+      var px = e.clientX - r.left, py = e.clientY - r.top;
+      var inPlot = px >= xa._offset && px <= xa._offset + xa._length && py >= y1._offset && py <= y1._offset + y1._length;
+      if (M.state === 'follow') {
+        var pt2 = pointFromEvent(gd, e); if (pt2) { M.b = pt2; }
+        M.state = 'done'; stopTrack(); drawMeasure(gd);
+        e.stopPropagation(); e.preventDefault(); return;
+      }
+      if (e.shiftKey && inPlot) {
+        var p0 = pointFromEvent(gd, e); if (!p0) { return; }
+        M.a = p0; M.b = p0; M.state = 'drag'; M.moved = false; M.sx = e.clientX; M.sy = e.clientY;
+        e.stopPropagation(); e.preventDefault();
+        D.addEventListener('mousemove', trackMove, true);
+        D.addEventListener('mouseup', trackUp, true);
+        drawMeasure(gd);
+        return;
+      }
+      if (M.state === 'done') { clearMeasure(); }     // a normal click removes the measurement (pan still works)
+    }
+    function redraw() { drawMeasure(gd); }
+
+    gd.__iswdMove = move; gd.__iswdLeave = hideAll; gd.__iswdDown = down; gd.__iswdRedraw = redraw; gd.__iswdOwner = ME;
     gd.addEventListener('mousemove', move);
     gd.addEventListener('mouseleave', hideAll);
+    gd.addEventListener('mousedown', down, true);
+    try { gd.on('plotly_afterplot', redraw); gd.on('plotly_relayouting', redraw); } catch (e) {}
+  }
+  function detach(gd) {
+    try {
+      gd.removeEventListener('mousemove', gd.__iswdMove);
+      gd.removeEventListener('mouseleave', gd.__iswdLeave);
+      gd.removeEventListener('mousedown', gd.__iswdDown, true);
+      if (gd.removeListener) {
+        gd.removeListener('plotly_afterplot', gd.__iswdRedraw);
+        gd.removeListener('plotly_relayouting', gd.__iswdRedraw);
+      }
+    } catch (e) {}
   }
   function tick() {
     var gd = D.querySelector('.js-plotly-plot');
     if (!gd || !gd._fullLayout || gd.__iswdOwner === ME) { return; }
-    if (gd.__iswdMove) {
-      try { gd.removeEventListener('mousemove', gd.__iswdMove); gd.removeEventListener('mouseleave', gd.__iswdLeave); } catch (e) {}
-    }
+    if (gd.__iswdMove) { detach(gd); }
     attach(gd);
   }
+  // Esc clears the measurement
+  try { if (D.__iswdKey) { D.removeEventListener('keydown', D.__iswdKey); } } catch (e) {}
+  D.__iswdKey = function (e) { if (e.key === 'Escape') { clearMeasure(); } };
+  D.addEventListener('keydown', D.__iswdKey);
   setInterval(tick, 500); tick();
 })();
 </script>
@@ -3311,12 +3477,30 @@ if _popup_tk:
             "Timeframe", _tf_keys, index=_tf_keys.index("1d"), horizontal=True,
             key="iswd_popup_tf", label_visibility="collapsed",
         )
-        _live_on = st.checkbox("🔴 Live (auto-refresh when market is open)", value=True, key="iswd_popup_live")
+        _c_live, _c_view = st.columns([1.5, 1])
+        with _c_live:
+            _live_on = st.checkbox("🔴 Live (auto-refresh)", value=True, key="iswd_popup_live")
+        with _c_view:
+            _view_sel = st.selectbox(
+                "View", list(_POPUP_VIEWS.keys()), index=0, key="iswd_popup_view",
+                label_visibility="collapsed", format_func=lambda v_k: f"View: {v_k}",
+            )
     _tf_cfg = _POPUP_TF.get(_tf_sel, _POPUP_TF["1d"])
     _mkt = _popup_market_state(_popup_tk) if _live_on else {"known": False, "open": False}
     _mkt_open = bool(_live_on and _mkt.get("open"))
     _slot = int(time.time() // _POPUP_LIVE_REFRESH_SEC) if _mkt_open else 0
-    _popup_data = _fetch_popup_ohlc_tf(_popup_tk, _tf_cfg["interval"], _tf_cfg["days"], _slot) or _fetch_popup_ohlc(_popup_tk)
+    _popup_data = _fetch_popup_ohlc_tf(_popup_tk, _tf_cfg["interval"], _tf_cfg["days"], 0)
+    if _popup_data and _mkt_open:
+        _rec_rows = _fetch_popup_ohlc_tf(_popup_tk, _tf_cfg["interval"], _tf_cfg["recent_days"], _slot)
+        if _rec_rows:
+            _last_t_s = _popup_data[-1]["time"]
+            _by_t = {r_x["time"]: r_x for r_x in _popup_data}
+            for r_x in _rec_rows:
+                if r_x["time"] >= _last_t_s:
+                    _by_t[r_x["time"]] = r_x
+            _popup_data = [_by_t[k_x] for k_x in sorted(_by_t)]
+    if not _popup_data:
+        _popup_data = _fetch_popup_ohlc(_popup_tk)
 
     st.markdown(
         "<style>"
@@ -3375,7 +3559,7 @@ if _popup_tk:
             + f" ({_last_p['time'].strftime(_t_fmt_hdr)}) &nbsp;|&nbsp; "
             + (f"Suggested Buy: **USD {_lv['buy']:,.2f}**" if _has_buy else "⚠️ **Tiada cadangan harga beli**")
         )
-        st.caption(_status_txt)
+        st.caption(_status_txt + "  ·  ⇧ Shift + drag on the chart = measure % / bars / days (Esc = clear)")
     with _hdr_r:
         _cmp_popup.html(
             """
@@ -3451,11 +3635,22 @@ document.getElementById("fs").onclick = function () {
         _popup_hline(_lv["sl"], "#ef4444", 1.6, "dot", f"SL {_lv['sl']:,.2f}", 11, False)
 
     # keep every line inside the visible price range
-    _y_lo = min([float(_pdf["low"].min())] + _line_prices)
-    _y_hi = max([float(_pdf["high"].max())] + _line_prices)
+    # (all history since 2019 is loaded; the first view shows only the chosen window)
+    _view_days = _POPUP_VIEWS.get(_view_sel)
+    if _view_days is None:
+        _view_days = _tf_cfg["view_days"]
+    _x_last = _pdf["time"].iloc[-1]
+    _x_first = _pdf["time"].iloc[0]
+    _x_start = _x_first if not _view_days else max(_x_first, _x_last - pd.Timedelta(days=int(_view_days)))
+    _pw = _pdf[_pdf["time"] >= _x_start]
+    if _pw.empty:
+        _pw = _pdf
+    _y_lo = min([float(_pw["low"].min())] + _line_prices)
+    _y_hi = max([float(_pw["high"].max())] + _line_prices)
     _pad = (_y_hi - _y_lo) * 0.04
     _fig_p.update_yaxes(range=[_y_lo - _pad, _y_hi + _pad], side="right", tickformat=",.2f", row=1, col=1)
-    _fig_p.update_yaxes(side="right", row=2, col=1)
+    _vmax_w = float(_pw["volume"].max() or 0)
+    _fig_p.update_yaxes(side="right", range=[0, _vmax_w * 1.1 if _vmax_w > 0 else 1], row=2, col=1)
 
     # ---- ISWD holdings: Increase / Decrease (Buy / Sell) / New Buy / Full Sell -> line + marker + remark
     try:
@@ -3476,12 +3671,12 @@ document.getElementById("fs").onclick = function () {
             _h_min, _h_max = int(_pdf["time"].dt.hour.min()), int(_pdf["time"].dt.hour.max())
             if _h_max < 23 and (_h_max - _h_min) < 20:
                 _rb.append(dict(pattern="hour", bounds=[_h_max + 1, _h_min]))
-    _x_span = _pdf["time"].iloc[-1] - _pdf["time"].iloc[0]
+    _x_span = _x_last - _x_start
     if _x_span <= pd.Timedelta(0):
         _x_span = pd.Timedelta(days=30)
     _fig_p.update_xaxes(
         rangebreaks=_rb, tickfont=dict(color="#cbd5e1", size=12),
-        range=[_pdf["time"].iloc[0] - _x_span * 0.01, _pdf["time"].iloc[-1] + _x_span * 0.12],
+        range=[_x_start - _x_span * 0.01, _x_last + _x_span * 0.12],
     )
     _fig_p.update_yaxes(tickfont=dict(color="#cbd5e1", size=12), gridcolor="rgba(148,163,184,0.15)")
     _fig_p.update_layout(
@@ -3493,7 +3688,7 @@ document.getElementById("fs").onclick = function () {
         hovermode="x unified",
         dragmode="pan",
         autosize=True,
-        uirevision=f"{_popup_tk}|{_tf_sel}",
+        uirevision=f"{_popup_tk}|{_tf_sel}|{_view_sel}",
         legend=dict(x=0.005, y=0.995, xanchor="left", yanchor="top",
                     bgcolor="rgba(15,23,42,0.6)", font=dict(size=11, color="#e2e8f0")),
     )
