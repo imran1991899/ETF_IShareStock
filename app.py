@@ -4383,11 +4383,13 @@ document.getElementById("fs").onclick = function () {
     if _show_sb and _lv.get("sl"):
         _popup_hline(_lv["sl"], "#ef4444", 1.6, "dot", f"SL {_lv['sl']:,.2f}", 11, False)
 
-    # ---- market OPEN: thin pink live-price line (moves with every refresh).
+    # ---- market OPEN: thin live-price line, green / red like the candle (moves with every refresh).
     #      market not open: pre-market line (orange) when pre-market data exists, otherwise the last price line
     if _mkt_open and _live_px and float(_live_px) > 0:
         _lv_px = float(_live_px)
-        _popup_hline(_lv_px, "#ec4899", 1.0, "solid", f"Live - {_lv_px:,.2f}", 12, True)
+        # same colours as the candles: green when the live price is at / above the current candle's open, red when below
+        _lv_col = "#22c55e" if _lv_px >= float(_last_p["open"]) else "#ef4444"
+        _popup_hline(_lv_px, _lv_col, 1.0, "solid", f"Live - {_lv_px:,.2f}", 12, True)
     else:
         try:
             _pm_data = fetch_premarket_data(_popup_tk, _premarket_slot())
