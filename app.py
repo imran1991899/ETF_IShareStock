@@ -3487,26 +3487,38 @@ with tab_watchlist:
 <script>
 (function () {
   var URL_PREFIX = "https://www.investing.com/charts/live-charts";
-  function openFull(url) {
-    var w = screen.availWidth || 1920, h = screen.availHeight || 1080;
-    var feat = "popup=yes,left=0,top=0,width=" + w + ",height=" + h + ",resizable=yes,scrollbars=yes";
-    var win = window.top.__origOpen ? window.top.__origOpen.call(window.top, url, "iswd_chart_window", feat)
-                                    : window.open(url, "iswd_chart_window", feat);
-    try { if (win) { win.moveTo(0, 0); win.resizeTo(w, h); win.focus(); } } catch (e) {}
-    return win;
-  }
+  // This function is evaluated INSIDE the parent (Streamlit) window, so it stays alive
+  // even after this iframe is destroyed on a rerun.
+  var installer = function () {
+    var P = window;
+    var URL_PREFIX = "https://www.investing.com/charts/live-charts";
+    var orig = P.__iswdOrigOpen || P.__origOpen || P.open.bind(P);
+    P.__iswdOrigOpen = orig;
+    P.__iswdOpenFull = function (url) {
+      var w = (P.screen && P.screen.availWidth) || 1920;
+      var h = (P.screen && P.screen.availHeight) || 1080;
+      var feat = "popup=yes,left=0,top=0,width=" + w + ",height=" + h + ",resizable=yes,scrollbars=yes";
+      var win = null;
+      try { win = orig(url, "iswd_chart_window", feat); } catch (e) {}
+      if (!win) { try { win = orig(url, "_blank"); } catch (e2) {} }
+      try { if (win) { win.moveTo(0, 0); win.resizeTo(w, h); win.focus(); } } catch (e3) {}
+      return win;
+    };
+    P.open = function (url) {
+      if (url && String(url).indexOf(URL_PREFIX) === 0) { return P.__iswdOpenFull(String(url)); }
+      return orig.apply(P, arguments);
+    };
+    P.__iswdChartPatched = true;
+  };
   try {
-    var top_w = window.parent;
-    if (!top_w.__iswdChartPatched) {
-      top_w.__origOpen = top_w.open.bind(top_w);
-      top_w.open = function (url) {
-        if (url && String(url).indexOf(URL_PREFIX) === 0) { return openFull(String(url)); }
-        return top_w.__origOpen.apply(top_w, arguments);
-      };
-      top_w.__iswdChartPatched = true;
-    }
+    window.parent.eval("(" + installer.toString() + ")();");
   } catch (e) {}
-  window.__iswdOpenFull = openFull;
+  window.__iswdOpenFull = function (url) {
+    try {
+      if (window.parent.__iswdOpenFull) { return window.parent.__iswdOpenFull(url); }
+    } catch (e) {}
+    return window.open(url, "_blank");
+  };
 })();
 </script>
 <button onclick="window.__iswdOpenFull('https://www.investing.com/charts/live-charts')"
