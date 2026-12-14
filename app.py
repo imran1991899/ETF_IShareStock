@@ -2925,6 +2925,377 @@ def _qp_float(name: str) -> float | None:
         return None
 
 
+# ---------------------------------------------------------------------------------------------
+# Popup chart extras: timeframe switch, crosshair, live market state, ISWD Increase/Decrease events
+# ---------------------------------------------------------------------------------------------
+# label -> candle interval + how much history to load.  "1d" is the default = 1.5 years of daily candles.
+# (Edit "days" / "interval" here if you want a different meaning for a button.)
+_POPUP_TF = {
+    "1h": {"interval": "1h", "days": 548, "intraday": True},     # hourly candles, 1.5y (Yahoo max = 730d)
+    "1d": {"interval": "1d", "days": 548, "intraday": False},    # daily candles, 1.5y  (DEFAULT)
+    "1w": {"interval": "1wk", "days": 1095, "intraday": False},  # weekly candles, 3y
+    "1m": {"interval": "1mo", "days": 3650, "intraday": False},  # monthly candles, 10y
+    "1y": {"interval": "1d", "days": 365, "intraday": False},    # last 1 year (daily candles)
+    "5y": {"interval": "1wk", "days": 1826, "intraday": False},  # last 5 years (weekly candles)
+}
+_POPUP_LIVE_REFRESH_SEC = 15      # refresh speed while the market is open
+_POPUP_IDLE_REFRESH_SEC = 60      # while closed: re-check every 60s so it goes live by itself at the open
+
+
+@st.cache_data(ttl=300, show_spinner=False, max_entries=48)
+def _fetch_popup_ohlc_tf(ticker: str, interval: str, days: int, slot: int = 0) -> list[dict]:
+    """OHLCV for the popup chart. `slot` only changes the cache key (used to force fresh data while live)."""
+    tk_p = str(ticker or "").strip().upper()
+    rows: list[dict] = []
+    if not tk_p:
+        return rows
+    intraday = interval in ("1h", "60m", "30m", "15m", "5m", "2m", "1m")
+    t_fmt = "%Y-%m-%d %H:%M:%S" if intraday else "%Y-%m-%d"
+    end_s = int(time.time()) + 86400
+    start_s = end_s - int(days) * 86400
+    if yf is not None:
+        try:
+            h_p = yf.Ticker(tk_p).history(
+                start=pd.Timestamp(start_s, unit="s").strftime("%Y-%m-%d"),
+                end=pd.Timestamp(end_s, unit="s").strftime("%Y-%m-%d"),
+                interval=interval,
+            )
+            if h_p is not None and not h_p.empty and all(c in h_p.columns for c in ("Open", "High", "Low", "Close")):
+                h_p = h_p.dropna(subset=["Open", "High", "Low", "Close"])
+                for idx_p, r_p in h_p.iterrows():
+                    ts_i = pd.Timestamp(idx_p)
+                    if ts_i.tzinfo is not None:
+                        ts_i = ts_i.tz_localize(None)      # keep the exchange wall-clock time
+                    rows.append({
+                        "time": ts_i.strftime(t_fmt),
+                        "open": float(r_p["Open"]), "high": float(r_p["High"]),
+                        "low": float(r_p["Low"]), "close": float(r_p["Close"]),
+                        "volume": float(r_p.get("Volume", 0) or 0),
+                    })
+        except Exception:
+            rows = []
+    if len(rows) < 5:
+        rows = []
+        for host_p in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+            try:
+                resp_p = requests.get(
+                    f"{host_p}/v8/finance/chart/{quote_plus(tk_p)}?period1={start_s}&period2={end_s}&interval={interval}",
+                    headers=OPENINSIDER_HEADERS, timeout=15,
+                )
+                if resp_p.status_code != 200:
+                    continue
+                res_p = ((resp_p.json() or {}).get("chart") or {}).get("result") or []
+                if not res_p:
+                    continue
+                gmt_off = int((res_p[0].get("meta") or {}).get("gmtoffset") or 0)
+                ts_p = res_p[0].get("timestamp") or []
+                q_p = (((res_p[0].get("indicators") or {}).get("quote") or [{}])[0]) or {}
+                for i_p, t_p in enumerate(ts_p):
+                    try:
+                        o_p, h_v, l_p, c_p = q_p["open"][i_p], q_p["high"][i_p], q_p["low"][i_p], q_p["close"][i_p]
+                        if None in (o_p, h_v, l_p, c_p):
+                            continue
+                        rows.append({
+                            "time": pd.to_datetime(int(t_p) + gmt_off, unit="s").strftime(t_fmt),
+                            "open": float(o_p), "high": float(h_v), "low": float(l_p), "close": float(c_p),
+                            "volume": float((q_p.get("volume") or [0] * len(ts_p))[i_p] or 0),
+                        })
+                    except Exception:
+                        continue
+                if len(rows) >= 5:
+                    break
+            except Exception:
+                continue
+    seen_d: dict[str, dict] = {}
+    for r_d in rows:
+        seen_d[r_d["time"]] = r_d
+    return [seen_d[k] for k in sorted(seen_d)]
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _popup_market_state(ticker: str) -> dict:
+    """Is the regular session of this stock open right now? (Yahoo trading-period metadata)"""
+    out = {"known": False, "open": False, "start": None, "end": None}
+    tk_m = str(ticker or "").strip().upper()
+    if not tk_m:
+        return out
+    for host_m in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            resp_m = requests.get(
+                f"{host_m}/v8/finance/chart/{quote_plus(tk_m)}?range=1d&interval=1m",
+                headers=OPENINSIDER_HEADERS, timeout=8,
+            )
+            if resp_m.status_code != 200:
+                continue
+            res_m = ((resp_m.json() or {}).get("chart") or {}).get("result") or []
+            if not res_m:
+                continue
+            meta_m = res_m[0].get("meta") or {}
+            reg_m = ((meta_m.get("currentTradingPeriod") or {}).get("regular")) or {}
+            s_v, e_v = reg_m.get("start"), reg_m.get("end")
+            if not (s_v and e_v):
+                continue
+            now_v = time.time()
+            is_open = float(s_v) <= now_v < float(e_v)
+            rmt = meta_m.get("regularMarketTime")
+            if is_open and rmt and now_v - float(rmt) > 2700:   # no trade for 45 min -> holiday / halted
+                is_open = False
+            out.update(known=True, open=bool(is_open), start=int(s_v), end=int(e_v))
+            return out
+        except Exception:
+            continue
+    return out
+
+
+def _popup_norm(val) -> str:
+    return re.sub(r"\s+", " ", str(val or "")).strip().upper()
+
+
+_POPUP_EV_META = {
+    # kind: (label, short symbol, colour, marker symbol)
+    "new":  ("New Buy", "▲ New Buy", "#38bdf8", "star"),
+    "inc":  ("Increase (Buy)", "▲ Increase", "#22c55e", "triangle-up"),
+    "dec":  ("Decrease (Sell)", "▼ Decrease", "#f97316", "triangle-down"),
+    "sell": ("Full Sell", "▼ Full Sell", "#ef4444", "x"),
+}
+
+
+def _popup_short_n(v: float) -> str:
+    a = abs(v)
+    if a >= 1e9:
+        return f"{v / 1e9:+.2f}B"
+    if a >= 1e6:
+        return f"{v / 1e6:+.2f}M"
+    if a >= 1e3:
+        return f"{v / 1e3:+.1f}K"
+    return f"{v:+,.0f}"
+
+
+def _popup_iswd_events(snapshots: dict, ticker: str, name: str) -> list[dict]:
+    """Between every two consecutive ISWD holdings snapshots: New Buy / Increase / Decrease / Full Sell of this stock."""
+    tk_u = str(ticker or "").strip().upper()
+    name_key = _popup_norm(name)
+    if not isinstance(snapshots, dict) or not tk_u:
+        return []
+    dates_sorted = sorted(str(d) for d in snapshots.keys())
+    per_date: dict = {}
+    names_seen: set = set()
+    for d_s in dates_sorted:
+        df_s = snapshots.get(d_s)
+        entries: list = []
+        if df_s is not None and not df_s.empty and "Ticker" in df_s.columns:
+            sub = df_s[df_s["Ticker"].astype(str).str.strip().str.upper() == tk_u]
+            for _i, r_s in sub.iterrows():
+                nk = _popup_norm(r_s.get("Name", ""))
+                try:
+                    sh = float(pd.to_numeric(r_s.get("Shares"), errors="coerce"))
+                except Exception:
+                    sh = float("nan")
+                entries.append((nk, sh))
+                names_seen.add(nk)
+        per_date[d_s] = entries
+    multi = len(names_seen) > 1
+
+    def _shares(d_s: str):
+        ents = per_date.get(d_s) or []
+        if multi and name_key:
+            ents = [e for e in ents if e[0] and (e[0] == name_key or e[0] in name_key or name_key in e[0])]
+        for _nk, sh in ents:
+            if sh is not None and not pd.isna(sh):
+                return float(sh)
+        return None
+
+    events: list[dict] = []
+    for i_d in range(1, len(dates_sorted)):
+        d_prev, d_curr = dates_sorted[i_d - 1], dates_sorted[i_d]
+        p_sh, c_sh = _shares(d_prev), _shares(d_curr)
+        if p_sh is None and c_sh is None:
+            continue
+        if p_sh is None:
+            kind, delta = "new", float(c_sh)
+        elif c_sh is None:
+            kind, delta = "sell", -float(p_sh)
+        elif c_sh > p_sh:
+            kind, delta = "inc", float(c_sh) - float(p_sh)
+        elif c_sh < p_sh:
+            kind, delta = "dec", float(c_sh) - float(p_sh)
+        else:
+            continue
+        pct = (delta / p_sh * 100.0) if p_sh else None
+        events.append({"date": d_curr, "prev_date": d_prev, "kind": kind,
+                       "prev": p_sh, "curr": c_sh, "delta": delta, "pct": pct})
+    return events
+
+
+def _popup_add_events(fig: go.Figure, pdf: pd.DataFrame, events: list[dict], intraday: bool,
+                      price_off: float) -> pd.DataFrame:
+    """Draw a vertical line + marker + remark on the chart for every ISWD Increase/Decrease/New Buy/Full Sell."""
+    cols = ["Snapshot date", "Chart candle", "Action", "Shares before", "Shares after", "Change", "Change %"]
+    if not events or pdf is None or pdf.empty:
+        return pd.DataFrame(columns=cols)
+    times = pdf["time"].reset_index(drop=True)
+    n_t = len(times)
+    med = times.diff().dropna().median() if n_t > 2 else pd.Timedelta(days=1)
+    guard = max(pd.Timedelta(days=5), med * 2)
+    mapped: list[tuple[dict, int]] = []
+    for ev in events:
+        d_e = pd.Timestamp(ev["date"])
+        if intraday:
+            idx = int(times.searchsorted(d_e, side="left"))
+            if idx >= n_t or (d_e < times.iloc[0] - pd.Timedelta(days=1)):
+                continue
+        else:
+            idx = int(times.searchsorted(d_e, side="right")) - 1
+            if idx < 0:
+                continue
+            if d_e - times.iloc[-1] > guard:
+                continue
+        mapped.append((ev, idx))
+    if not mapped:
+        return pd.DataFrame(columns=cols)
+
+    # vertical lines (all) + remarks (latest 25 only, to keep the chart readable)
+    text_from = max(0, len(mapped) - 25)
+    for k_e, (ev, idx) in enumerate(mapped):
+        lbl, sym, colr, _mk = _POPUP_EV_META[ev["kind"]]
+        t_x = times.iloc[idx]
+        fig.add_shape(
+            type="line", x0=t_x, x1=t_x, y0=0, y1=1, xref="x", yref="y domain",
+            line=dict(color=colr, width=1, dash="dot"), layer="below",
+        )
+        if k_e >= text_from:
+            fig.add_annotation(
+                x=t_x, y=1, xref="x", yref="y domain", showarrow=False,
+                text=f"{sym} {_popup_short_n(ev['delta'])} · {str(ev['date'])[5:]}",
+                textangle=-90, xanchor="right", yanchor="top", xshift=-1,
+                font=dict(color=colr, size=11), bgcolor="rgba(15,23,42,0.55)", borderpad=1,
+            )
+
+    # markers (one legend entry per kind)
+    for kind, (lbl, _sym, colr, mk_sym) in _POPUP_EV_META.items():
+        pts = [(ev, idx) for ev, idx in mapped if ev["kind"] == kind]
+        if not pts:
+            continue
+        is_buy = kind in ("new", "inc")
+        xs, ys, tx = [], [], []
+        for ev, idx in pts:
+            row_c = pdf.iloc[idx]
+            ys.append(float(row_c["low"]) - price_off if is_buy else float(row_c["high"]) + price_off)
+            xs.append(times.iloc[idx])
+            prev_t = "—" if ev["prev"] is None else f"{ev['prev']:,.0f}"
+            curr_t = "—" if ev["curr"] is None else f"{ev['curr']:,.0f}"
+            pct_t = "" if ev["pct"] is None else f" ({ev['pct']:+.2f}%)"
+            tx.append(
+                f"<b>{lbl}</b><br>ISWD as of {ev['date']} (vs {ev['prev_date']})<br>"
+                f"Shares {prev_t} → {curr_t}<br>Change {ev['delta']:+,.0f}{pct_t}"
+            )
+        fig.add_trace(
+            go.Scatter(
+                x=xs, y=ys, mode="markers", name=lbl, text=tx, hovertemplate="%{text}<extra></extra>",
+                marker=dict(symbol=mk_sym, size=12, color=colr, line=dict(color="#0f172a", width=1)),
+            ),
+            row=1, col=1,
+        )
+
+    tbl = []
+    for ev, idx in reversed(mapped):
+        tbl.append({
+            "Snapshot date": ev["date"],
+            "Chart candle": str(times.iloc[idx])[:16 if intraday else 10],
+            "Action": _POPUP_EV_META[ev["kind"]][0],
+            "Shares before": None if ev["prev"] is None else round(ev["prev"]),
+            "Shares after": None if ev["curr"] is None else round(ev["curr"]),
+            "Change": round(ev["delta"]),
+            "Change %": None if ev["pct"] is None else round(ev["pct"], 2),
+        })
+    return pd.DataFrame(tbl, columns=cols)
+
+
+_POPUP_CROSSHAIR_JS = r"""
+<script>
+(function () {
+  var D, P;
+  try { P = window.parent; D = P.document; } catch (e) { return; }
+  var INTRA = __INTRADAY__;
+  var ME = 'c' + Math.random().toString(36).slice(2);
+  var BASE = 'position:fixed;display:none;pointer-events:none;';
+  var TAG = BASE + 'z-index:9999;background:#f8fafc;color:#0f172a;font:600 12px Arial,sans-serif;padding:2px 7px;border-radius:3px;box-shadow:0 1px 4px rgba(0,0,0,.5);white-space:nowrap;';
+  function mk(id, css) {
+    var old = D.getElementById(id); if (old) { old.remove(); }
+    var el = D.createElement('div'); el.id = id; el.style.cssText = css; D.body.appendChild(el); return el;
+  }
+  var vl = mk('iswd_cx_v', BASE + 'z-index:9998;width:0;border-left:1px dashed #94a3b8;');
+  var hl = mk('iswd_cx_h', BASE + 'z-index:9998;height:0;border-top:1px dashed #94a3b8;');
+  var yt = mk('iswd_cx_y', TAG);
+  var xt = mk('iswd_cx_x', TAG);
+  function hideAll() { vl.style.display = 'none'; hl.style.display = 'none'; yt.style.display = 'none'; xt.style.display = 'none'; }
+  function fmtY(v, big) {
+    if (big) {
+      var a = Math.abs(v);
+      if (a >= 1e9) { return (v / 1e9).toFixed(2) + 'B'; }
+      if (a >= 1e6) { return (v / 1e6).toFixed(2) + 'M'; }
+      if (a >= 1e3) { return (v / 1e3).toFixed(1) + 'K'; }
+      return v.toFixed(0);
+    }
+    return v.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  }
+  function attach(gd) {
+    function move(e) {
+      var fl = gd._fullLayout;
+      if (!fl || !fl.xaxis || !fl.yaxis) { return; }
+      var xa = fl.xaxis, y1 = fl.yaxis, y2 = fl.yaxis2;
+      var r = gd.getBoundingClientRect();
+      var px = e.clientX - r.left, py = e.clientY - r.top;
+      var left = xa._offset, right = xa._offset + xa._length;
+      var top = y1._offset;
+      var bottom = y2 ? (y2._offset + y2._length) : (y1._offset + y1._length);
+      if (px < left || px > right || py < top || py > bottom) { hideAll(); return; }
+      vl.style.display = 'block'; vl.style.left = e.clientX + 'px';
+      vl.style.top = (r.top + top) + 'px'; vl.style.height = (bottom - top) + 'px';
+      hl.style.display = 'block'; hl.style.top = e.clientY + 'px';
+      hl.style.left = (r.left + left) + 'px'; hl.style.width = (right - left) + 'px';
+      var ya = null, big = false;
+      if (py >= y1._offset && py <= y1._offset + y1._length) { ya = y1; }
+      else if (y2 && py >= y2._offset && py <= y2._offset + y2._length) { ya = y2; big = true; }
+      if (ya && ya.range) {
+        var val = ya.range[1] - ((py - ya._offset) / ya._length) * (ya.range[1] - ya.range[0]);
+        yt.textContent = fmtY(val, big); yt.style.display = 'block';
+        yt.style.left = (r.left + right + 2) + 'px';
+        yt.style.top = (e.clientY - yt.offsetHeight / 2) + 'px';
+      } else { yt.style.display = 'none'; }
+      var raw = null;
+      try { raw = xa.p2d(px - xa._offset); } catch (err) { raw = null; }
+      var txt = '';
+      if (typeof raw === 'string') { txt = raw.slice(0, INTRA ? 16 : 10); }
+      else if (raw !== null && raw !== undefined) { txt = String(raw); }
+      if (txt) {
+        xt.textContent = txt; xt.style.display = 'block';
+        xt.style.top = (r.top + bottom + 2) + 'px';
+        xt.style.left = (e.clientX - xt.offsetWidth / 2) + 'px';
+      } else { xt.style.display = 'none'; }
+    }
+    gd.__iswdMove = move; gd.__iswdLeave = hideAll; gd.__iswdOwner = ME;
+    gd.addEventListener('mousemove', move);
+    gd.addEventListener('mouseleave', hideAll);
+  }
+  function tick() {
+    var gd = D.querySelector('.js-plotly-plot');
+    if (!gd || !gd._fullLayout || gd.__iswdOwner === ME) { return; }
+    if (gd.__iswdMove) {
+      try { gd.removeEventListener('mousemove', gd.__iswdMove); gd.removeEventListener('mouseleave', gd.__iswdLeave); } catch (e) {}
+    }
+    attach(gd);
+  }
+  setInterval(tick, 500); tick();
+})();
+</script>
+"""
+
+
+def _popup_crosshair_script(intraday: bool) -> str:
+    return _POPUP_CROSSHAIR_JS.replace("__INTRADAY__", "true" if intraday else "false")
+
+
 _popup_tk = st.query_params.get("iswd_chart")
 if _popup_tk:
     import streamlit.components.v1 as _cmp_popup
@@ -2933,7 +3304,19 @@ if _popup_tk:
     _popup_tk = str(_popup_tk).strip().upper()
     _popup_nm = str(st.query_params.get("iswd_nm") or _popup_tk)
     _lv = {k: _qp_float(f"iswd_{k}") for k in ("buy", "lo", "hi", "sl")}
-    _popup_data = _fetch_popup_ohlc(_popup_tk)
+    _hdr_l, _hdr_m, _hdr_r = st.columns([5, 3.4, 1.3])
+    _tf_keys = list(_POPUP_TF.keys())
+    with _hdr_m:
+        _tf_sel = st.radio(
+            "Timeframe", _tf_keys, index=_tf_keys.index("1d"), horizontal=True,
+            key="iswd_popup_tf", label_visibility="collapsed",
+        )
+        _live_on = st.checkbox("🔴 Live (auto-refresh when market is open)", value=True, key="iswd_popup_live")
+    _tf_cfg = _POPUP_TF.get(_tf_sel, _POPUP_TF["1d"])
+    _mkt = _popup_market_state(_popup_tk) if _live_on else {"known": False, "open": False}
+    _mkt_open = bool(_live_on and _mkt.get("open"))
+    _slot = int(time.time() // _POPUP_LIVE_REFRESH_SEC) if _mkt_open else 0
+    _popup_data = _fetch_popup_ohlc_tf(_popup_tk, _tf_cfg["interval"], _tf_cfg["days"], _slot) or _fetch_popup_ohlc(_popup_tk)
 
     st.markdown(
         "<style>"
@@ -2944,7 +3327,7 @@ if _popup_tk:
         ".stApp p,.stApp span,.stApp strong{color:#e2e8f0;}"
         "[data-testid='stPlotlyChart'],[data-testid='stPlotlyChart'] > div,"
         "[data-testid='stPlotlyChart'] .js-plotly-plot,[data-testid='stPlotlyChart'] .plot-container,"
-        "[data-testid='stPlotlyChart'] .svg-container{height:calc(100vh - 92px) !important;}"
+        "[data-testid='stPlotlyChart'] .svg-container{height:calc(100vh - 132px) !important;}"
         "</style>",
         unsafe_allow_html=True,
     )
@@ -2954,16 +3337,45 @@ if _popup_tk:
 
     _pdf = pd.DataFrame(_popup_data)
     _pdf["time"] = pd.to_datetime(_pdf["time"])
+    _live_px = None
+    if _mkt_open:
+        try:
+            _live_px = fetch_live_price(_popup_tk)
+        except Exception:
+            _live_px = None
+        if _live_px and _live_px > 0:
+            _li = _pdf.index[-1]
+            _pdf.loc[_li, "close"] = float(_live_px)
+            _pdf.loc[_li, "high"] = max(float(_pdf.loc[_li, "high"]), float(_live_px))
+            _pdf.loc[_li, "low"] = min(float(_pdf.loc[_li, "low"]), float(_live_px))
+        else:
+            _live_px = None
     _last_p = _pdf.iloc[-1]
     _has_buy = bool(_lv.get("buy"))
+    _t_fmt_hdr = "%Y-%m-%d %H:%M" if _tf_cfg["intraday"] else "%Y-%m-%d"
 
-    _hdr_l, _hdr_r = st.columns([5, 1])
+    if not _live_on:
+        _status_txt = "⏸ Live is off"
+    elif _mkt_open:
+        _status_txt = f"🟢 LIVE — market open · refreshing every {_POPUP_LIVE_REFRESH_SEC}s"
+    elif _mkt.get("known"):
+        _st_start = _mkt.get("start") or 0
+        _mins = int((_st_start - time.time()) // 60)
+        if _mins > 0 and _mins < 60 * 36:
+            _status_txt = f"⚪ Market closed — opens in {_mins // 60}h {_mins % 60:02d}m · goes live automatically"
+        else:
+            _status_txt = "⚪ Market closed — goes live automatically when it opens"
+    else:
+        _status_txt = f"⚪ Market status unknown — re-checking every {_POPUP_IDLE_REFRESH_SEC}s"
+
     with _hdr_l:
         st.markdown(
-            f"**{_popup_tk} — {_popup_nm}** &nbsp;|&nbsp; Last close: **{_last_p['close']:,.2f}** "
-            f"({_last_p['time'].strftime('%Y-%m-%d')}) &nbsp;|&nbsp; "
+            f"**{_popup_tk} — {_popup_nm}** &nbsp;|&nbsp; "
+            + (f"Live: **{_last_p['close']:,.2f}**" if _live_px else f"Last close: **{_last_p['close']:,.2f}**")
+            + f" ({_last_p['time'].strftime(_t_fmt_hdr)}) &nbsp;|&nbsp; "
             + (f"Suggested Buy: **USD {_lv['buy']:,.2f}**" if _has_buy else "⚠️ **Tiada cadangan harga beli**")
         )
+        st.caption(_status_txt)
     with _hdr_r:
         _cmp_popup.html(
             """
@@ -2993,7 +3405,7 @@ document.getElementById("fs").onclick = function () {
   })(0);
 };
 </script>
-""",
+""" + _popup_crosshair_script(bool(_tf_cfg["intraday"])),
             height=42,
         )
 
@@ -3016,40 +3428,27 @@ document.getElementById("fs").onclick = function () {
         row=2, col=1,
     )
 
-    # ---- horizontal lines from 'Cadangan Harga Beli (Suggested Buy)'
+    # ---- horizontal lines from 'Cadangan Harga Beli (Suggested Buy)'  (remarks sit at the RIGHT edge)
     _line_prices: list[float] = []
+
+    def _popup_hline(price: float, colr: str, width: float, dash: str, txt: str, size: int, above: bool) -> None:
+        _line_prices.append(price)
+        _fig_p.add_hline(y=price, row=1, col=1, line=dict(color=colr, width=width, dash=dash))
+        _fig_p.add_annotation(
+            x=0.998, xref="x domain", xanchor="right",
+            y=price, yref="y", yanchor="bottom" if above else "top",
+            text=txt, showarrow=False, font=dict(color=colr, size=size),
+            bgcolor="rgba(15,23,42,0.72)", borderpad=1,
+        )
+
     if _lv.get("buy"):
-        _line_prices.append(_lv["buy"])
-        _fig_p.add_hline(
-            y=_lv["buy"], row=1, col=1,
-            line=dict(color="#facc15", width=2.4, dash="dash"),
-            annotation_text=f"Suggested Buy {_lv['buy']:,.2f}", annotation_position="top left",
-            annotation_font=dict(color="#facc15", size=13),
-        )
+        _popup_hline(_lv["buy"], "#facc15", 2.4, "dash", f"Suggested Buy {_lv['buy']:,.2f}", 13, True)
     if _lv.get("lo"):
-        _line_prices.append(_lv["lo"])
-        _fig_p.add_hline(
-            y=_lv["lo"], row=1, col=1,
-            line=dict(color="#22c55e", width=1.5, dash="dot"),
-            annotation_text=f"Zon Low {_lv['lo']:,.2f}", annotation_position="bottom left",
-            annotation_font=dict(color="#22c55e", size=11),
-        )
+        _popup_hline(_lv["lo"], "#22c55e", 1.5, "dot", f"Zon Low {_lv['lo']:,.2f}", 11, False)
     if _lv.get("hi"):
-        _line_prices.append(_lv["hi"])
-        _fig_p.add_hline(
-            y=_lv["hi"], row=1, col=1,
-            line=dict(color="#22c55e", width=1.5, dash="dot"),
-            annotation_text=f"Zon High {_lv['hi']:,.2f}", annotation_position="top left",
-            annotation_font=dict(color="#22c55e", size=11),
-        )
+        _popup_hline(_lv["hi"], "#22c55e", 1.5, "dot", f"Zon High {_lv['hi']:,.2f}", 11, True)
     if _lv.get("sl"):
-        _line_prices.append(_lv["sl"])
-        _fig_p.add_hline(
-            y=_lv["sl"], row=1, col=1,
-            line=dict(color="#ef4444", width=1.6, dash="dot"),
-            annotation_text=f"SL {_lv['sl']:,.2f}", annotation_position="bottom left",
-            annotation_font=dict(color="#ef4444", size=11),
-        )
+        _popup_hline(_lv["sl"], "#ef4444", 1.6, "dot", f"SL {_lv['sl']:,.2f}", 11, False)
 
     # keep every line inside the visible price range
     _y_lo = min([float(_pdf["low"].min())] + _line_prices)
@@ -3057,7 +3456,33 @@ document.getElementById("fs").onclick = function () {
     _pad = (_y_hi - _y_lo) * 0.04
     _fig_p.update_yaxes(range=[_y_lo - _pad, _y_hi + _pad], side="right", tickformat=",.2f", row=1, col=1)
     _fig_p.update_yaxes(side="right", row=2, col=1)
-    _fig_p.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])], tickfont=dict(color="#cbd5e1", size=12))
+
+    # ---- ISWD holdings: Increase / Decrease (Buy / Sell) / New Buy / Full Sell -> line + marker + remark
+    try:
+        _snap_all = load_daily_files()
+    except Exception:
+        _snap_all = {}
+    _ev_list = _popup_iswd_events(_snap_all, _popup_tk, _popup_nm)
+    _ev_tbl = _popup_add_events(
+        _fig_p, _pdf, _ev_list, bool(_tf_cfg["intraday"]), price_off=(_y_hi - _y_lo) * 0.02,
+    )
+
+    # ---- x axis: skip closed days/hours, keep empty room on the right for the remarks
+    if _tf_cfg["interval"] in ("1wk", "1mo"):
+        _rb = []
+    else:
+        _rb = [dict(bounds=["sat", "mon"])]
+        if _tf_cfg["intraday"]:
+            _h_min, _h_max = int(_pdf["time"].dt.hour.min()), int(_pdf["time"].dt.hour.max())
+            if _h_max < 23 and (_h_max - _h_min) < 20:
+                _rb.append(dict(pattern="hour", bounds=[_h_max + 1, _h_min]))
+    _x_span = _pdf["time"].iloc[-1] - _pdf["time"].iloc[0]
+    if _x_span <= pd.Timedelta(0):
+        _x_span = pd.Timedelta(days=30)
+    _fig_p.update_xaxes(
+        rangebreaks=_rb, tickfont=dict(color="#cbd5e1", size=12),
+        range=[_pdf["time"].iloc[0] - _x_span * 0.01, _pdf["time"].iloc[-1] + _x_span * 0.12],
+    )
     _fig_p.update_yaxes(tickfont=dict(color="#cbd5e1", size=12), gridcolor="rgba(148,163,184,0.15)")
     _fig_p.update_layout(
         template="plotly_dark",
@@ -3068,6 +3493,9 @@ document.getElementById("fs").onclick = function () {
         hovermode="x unified",
         dragmode="pan",
         autosize=True,
+        uirevision=f"{_popup_tk}|{_tf_sel}",
+        legend=dict(x=0.005, y=0.995, xanchor="left", yanchor="top",
+                    bgcolor="rgba(15,23,42,0.6)", font=dict(size=11, color="#e2e8f0")),
     )
     try:
         _h_px = max(420, min(2200, int(float(st.query_params.get("iswd_h") or 820))))
@@ -3079,6 +3507,24 @@ document.getElementById("fs").onclick = function () {
         st.plotly_chart(_fig_p, use_container_width=True, config=_popup_cfg)
     except TypeError:
         st.plotly_chart(_fig_p, width="stretch", config=_popup_cfg)
+
+    with st.expander(f"📋 ISWD Increase / Decrease (Buy / Sell) history — {len(_ev_tbl)} event(s)", expanded=False):
+        if _ev_tbl.empty:
+            st.caption("No Increase / Decrease / New Buy / Full Sell found for this stock in the downloaded ISWD snapshots (inside the chart range).")
+        else:
+            try:
+                st.dataframe(_ev_tbl, use_container_width=True, hide_index=True)
+            except TypeError:
+                st.dataframe(_ev_tbl, width="stretch", hide_index=True)
+
+    # live data: auto-refresh while the market is open; while closed, re-check every minute so it goes live by itself
+    if _live_on:
+        _iv_sec = _POPUP_LIVE_REFRESH_SEC if _mkt_open else _POPUP_IDLE_REFRESH_SEC
+        if st_autorefresh is not None:
+            st_autorefresh(interval=_iv_sec * 1000, key="iswd_popup_autorefresh")
+        else:
+            time.sleep(_iv_sec)
+            (st.rerun if hasattr(st, "rerun") else st.experimental_rerun)()
     st.stop()
 
 
