@@ -3656,6 +3656,16 @@ _POPUP_CROSSHAIR_JS = r"""
     minfo.style.top = ly + 'px';
   }
 
+  function ensurePlotly() {
+    try {
+      if (P.Plotly || P.__iswdPlotlyLoading) { return; }
+      P.__iswdPlotlyLoading = true;
+      var sc = D.createElement('script');
+      sc.src = 'https://cdn.plot.ly/plotly-2.35.2.min.js';
+      sc.async = true;
+      D.head.appendChild(sc);
+    } catch (e) {}
+  }
   function attach(gd) {
     // ---- crosshair
     function move(e) {
@@ -3719,6 +3729,38 @@ _POPUP_CROSSHAIR_JS = r"""
       var fl = gd._fullLayout; if (!fl || !fl.xaxis || !fl.yaxis) { return; }
       var xa = fl.xaxis, y1 = fl.yaxis, r = gd.getBoundingClientRect();
       var px = e.clientX - r.left, py = e.clientY - r.top;
+      // ---- drag up / down on the price axis (right side) = SCALE the price range (not move the chart)
+      var rEdge = xa._offset + xa._length;
+      if (px > rEdge && px <= rEdge + 90 && py >= y1._offset && py <= y1._offset + y1._length && y1.range) {
+        var lo0 = y1.range[0], hi0 = y1.range[1], y0 = e.clientY, busy = false, lastRg = null;
+        var applyRg = function () {
+          busy = false;
+          if (!lastRg) { return; }
+          var upd = {'yaxis.range': lastRg, 'yaxis.autorange': false};
+          try {
+            var PL = P.Plotly;
+            var fn = PL && (PL._guiRelayout || PL.relayout);
+            if (fn) { fn.call(PL, gd, upd); return; }
+          } catch (err0) {}
+          try { gd.layout.yaxis.range = lastRg; gd.layout.yaxis.autorange = false; P.dispatchEvent(new Event('resize')); } catch (err1) {}
+        };
+        var onMv = function (ev) {
+          var k = Math.exp((ev.clientY - y0) * 0.006);
+          var c0 = (lo0 + hi0) / 2, half = (hi0 - lo0) / 2 * k;
+          lastRg = [c0 - half, c0 + half];
+          if (!busy) { busy = true; P.requestAnimationFrame(applyRg); }
+          ev.preventDefault();
+        };
+        var onUp = function () {
+          D.removeEventListener('mousemove', onMv, true);
+          D.removeEventListener('mouseup', onUp, true);
+        };
+        D.addEventListener('mousemove', onMv, true);
+        D.addEventListener('mouseup', onUp, true);
+        ensurePlotly();
+        e.stopPropagation(); e.preventDefault();
+        return;
+      }
       var inPlot = px >= xa._offset && px <= xa._offset + xa._length && py >= y1._offset && py <= y1._offset + y1._length;
       if (M.state === 'follow') {
         var pt2 = pointFromEvent(gd, e); if (pt2) { M.b = pt2; }
@@ -3765,6 +3807,7 @@ _POPUP_CROSSHAIR_JS = r"""
   try { if (D.__iswdKey) { D.removeEventListener('keydown', D.__iswdKey); } } catch (e) {}
   D.__iswdKey = function (e) { if (e.key === 'Escape') { clearMeasure(); } };
   D.addEventListener('keydown', D.__iswdKey);
+  ensurePlotly();
   setInterval(tick, 500); tick();
 })();
 </script>
