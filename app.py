@@ -1886,7 +1886,12 @@ def fetch_watchlist_row_data(
         action_note = "JANGAN BELI / JANGAN ENTRY"
 
     clean_name_label = re.sub(r"#.*$", "", str(name or tk)).strip() or tk
-    clickable_name_url = f"{tv_url}#{quote_plus(clean_name_label)}"
+    _link_q = f"?iswd_tk={quote_plus(str(tk))}&iswd_nm={quote_plus(clean_name_label)}"
+    _sb_m_link = _SUGGESTED_BUY_RE.search(str(suggested_buy_cell or ""))
+    if _sb_m_link:
+        _lk = lambda i: _sb_m_link.group(i).replace(",", "")
+        _link_q += f"&iswd_buy={_lk(1)}&iswd_lo={_lk(3)}&iswd_hi={_lk(4)}&iswd_sl={_lk(5)}"
+    clickable_name_url = f"{tv_url}{_link_q}#{quote_plus(clean_name_label)}"
 
     return {
         "Ticker": tk,
@@ -2850,6 +2855,180 @@ def _save_watchlist_checked(tickers: set[str]) -> None:
         pass
 
 
+# ---------------------------------------------------------------------------------------------
+# Full-screen chart page: opened in a new window when a 'Nama Syarikat' link is clicked.
+# Shows the CORRECT stock (candlestick) with horizontal lines from 'Cadangan Harga Beli (Suggested Buy)'.
+# ---------------------------------------------------------------------------------------------
+@st.cache_data(ttl=300, show_spinner=False)
+def _fetch_popup_ohlc(ticker: str) -> list[dict]:
+    tk_p = str(ticker or "").strip().upper()
+    rows: list[dict] = []
+    if not tk_p:
+        return rows
+    if yf is not None:
+        try:
+            h_p = yf.Ticker(tk_p).history(period="1y", interval="1d")
+            if h_p is not None and not h_p.empty and all(c in h_p.columns for c in ("Open", "High", "Low", "Close")):
+                h_p = h_p.dropna(subset=["Open", "High", "Low", "Close"])
+                for idx_p, r_p in h_p.iterrows():
+                    rows.append({
+                        "time": pd.Timestamp(idx_p).strftime("%Y-%m-%d"),
+                        "open": float(r_p["Open"]), "high": float(r_p["High"]),
+                        "low": float(r_p["Low"]), "close": float(r_p["Close"]),
+                        "volume": float(r_p.get("Volume", 0) or 0),
+                    })
+        except Exception:
+            rows = []
+    if len(rows) < 5:
+        rows = []
+        for host_p in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+            try:
+                resp_p = requests.get(
+                    f"{host_p}/v8/finance/chart/{quote_plus(tk_p)}?range=1y&interval=1d",
+                    headers=OPENINSIDER_HEADERS, timeout=12,
+                )
+                if resp_p.status_code != 200:
+                    continue
+                res_p = ((resp_p.json() or {}).get("chart") or {}).get("result") or []
+                if not res_p:
+                    continue
+                ts_p = res_p[0].get("timestamp") or []
+                q_p = (((res_p[0].get("indicators") or {}).get("quote") or [{}])[0]) or {}
+                for i_p, t_p in enumerate(ts_p):
+                    try:
+                        o_p, h_v, l_p, c_p = q_p["open"][i_p], q_p["high"][i_p], q_p["low"][i_p], q_p["close"][i_p]
+                        if None in (o_p, h_v, l_p, c_p):
+                            continue
+                        rows.append({
+                            "time": pd.to_datetime(t_p, unit="s").strftime("%Y-%m-%d"),
+                            "open": float(o_p), "high": float(h_v), "low": float(l_p), "close": float(c_p),
+                            "volume": float((q_p.get("volume") or [0] * len(ts_p))[i_p] or 0),
+                        })
+                    except Exception:
+                        continue
+                if len(rows) >= 5:
+                    break
+            except Exception:
+                continue
+    # lightweight-charts needs unique, ascending dates
+    seen_d: dict[str, dict] = {}
+    for r_d in rows:
+        seen_d[r_d["time"]] = r_d
+    return [seen_d[k] for k in sorted(seen_d)]
+
+
+def _qp_float(name: str) -> float | None:
+    try:
+        raw_v = st.query_params.get(name)
+        return float(str(raw_v).replace(",", "")) if raw_v not in (None, "") else None
+    except Exception:
+        return None
+
+
+_popup_tk = st.query_params.get("iswd_chart")
+if _popup_tk:
+    import streamlit.components.v1 as _cmp_popup
+
+    _popup_tk = str(_popup_tk).strip().upper()
+    _popup_nm = str(st.query_params.get("iswd_nm") or _popup_tk)
+    _lv = {k: _qp_float(f"iswd_{k}") for k in ("buy", "lo", "hi", "sl")}
+    _popup_data = _fetch_popup_ohlc(_popup_tk)
+
+    st.markdown(
+        "<style>header,[data-testid='stToolbar'],[data-testid='stSidebar'],[data-testid='stHeader'],footer"
+        "{display:none !important;} .block-container{padding:0 !important;max-width:100% !important;}"
+        "iframe{border:0;}</style>",
+        unsafe_allow_html=True,
+    )
+    if not _popup_data:
+        st.error(f"Tiada data harga untuk {_popup_tk}.")
+        st.stop()
+
+    _popup_html = """
+<style>
+  html,body{margin:0;padding:0;background:#0f172a;color:#e2e8f0;font-family:Arial,sans-serif;}
+  #bar{height:44px;display:flex;align-items:center;gap:12px;padding:0 12px;background:#1e293b;box-sizing:border-box;}
+  #bar b{font-size:15px;} #bar span{font-size:12px;color:#94a3b8;}
+  #bar button{padding:5px 12px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;cursor:pointer;font:600 12px Arial;}
+  #c{width:100%;height:calc(100vh - 44px);}
+</style>
+<div id="bar"><b>__TITLE__</b><span id="info"></span>
+  <button id="fs">&#128421; Fullscreen</button></div>
+<div id="c"></div>
+<script>
+(function () {
+  var DATA = __DATA__, LV = __LV__;
+  function sizeFrame() {
+    try { var fe = window.frameElement; if (fe) { fe.style.height = (window.parent.innerHeight - 4) + "px"; } } catch (e) {}
+  }
+  sizeFrame();
+  try { window.parent.addEventListener("resize", sizeFrame); } catch (e) {}
+
+  document.getElementById("fs").onclick = function () {
+    try {
+      var d = window.parent.document;
+      if (d.fullscreenElement) { d.exitFullscreen(); } else { d.documentElement.requestFullscreen(); }
+    } catch (e) { try { document.documentElement.requestFullscreen(); } catch (e2) {} }
+  };
+
+  function draw() {
+    var el = document.getElementById("c");
+    var chart = LightweightCharts.createChart(el, {
+      autoSize: true,
+      layout: { background: { color: "#0f172a" }, textColor: "#cbd5e1" },
+      grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
+      rightPriceScale: { borderColor: "#334155" },
+      timeScale: { borderColor: "#334155" },
+      crosshair: { mode: 0 }
+    });
+    var candles = chart.addCandlestickSeries({
+      upColor: "#22c55e", downColor: "#ef4444", borderVisible: false,
+      wickUpColor: "#22c55e", wickDownColor: "#ef4444"
+    });
+    candles.setData(DATA.map(function (r) { return { time: r.time, open: r.open, high: r.high, low: r.low, close: r.close }; }));
+    var vol = chart.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "vol" });
+    chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+    vol.setData(DATA.map(function (r) {
+      return { time: r.time, value: r.volume, color: r.close >= r.open ? "rgba(34,197,94,0.45)" : "rgba(239,68,68,0.45)" };
+    }));
+
+    if (LV.buy) { candles.createPriceLine({ price: LV.buy, color: "#facc15", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "Suggested Buy " + LV.buy.toFixed(2) }); }
+    if (LV.lo)  { candles.createPriceLine({ price: LV.lo,  color: "#22c55e", lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: "Zon Low" }); }
+    if (LV.hi)  { candles.createPriceLine({ price: LV.hi,  color: "#22c55e", lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: "Zon High" }); }
+    if (LV.sl)  { candles.createPriceLine({ price: LV.sl,  color: "#ef4444", lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: "SL " + LV.sl.toFixed(2) }); }
+    chart.timeScale().fitContent();
+
+    var last = DATA[DATA.length - 1];
+    document.getElementById("info").textContent =
+      "Last close: " + last.close.toFixed(2) + " (" + last.time + ")" +
+      (LV.buy ? "   |   Suggested Buy: " + LV.buy.toFixed(2) : "   |   Tiada cadangan harga beli");
+  }
+
+  function load(urls, i) {
+    if (window.LightweightCharts) { draw(); return; }
+    if (i >= urls.length) { document.getElementById("c").innerHTML = "<p style='padding:20px'>Gagal memuatkan library chart.</p>"; return; }
+    var sc = document.createElement("script");
+    sc.src = urls[i];
+    sc.onload = draw;
+    sc.onerror = function () { load(urls, i + 1); };
+    document.head.appendChild(sc);
+  }
+  load([
+    "https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js",
+    "https://cdn.jsdelivr.net/npm/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"
+  ], 0);
+})();
+</script>
+"""
+    _popup_html = (
+        _popup_html.replace("__TITLE__", f"{_popup_tk} — {_popup_nm}".replace("<", "").replace(">", ""))
+        .replace("__DATA__", json.dumps(_popup_data))
+        .replace("__LV__", json.dumps({k: v for k, v in _lv.items() if v}))
+    )
+    _cmp_popup.html(_popup_html, height=900)
+    st.stop()
+
+
 # The checked (liked) watchlist tickers live in session state AND in a small file, so they stay when the
 # data is refreshed / the watchlist is regenerated, until the user un-checks them.
 if "watchlist_checked" not in st.session_state:
@@ -3505,7 +3684,23 @@ with tab_watchlist:
       return win;
     };
     P.open = function (url) {
-      if (url && String(url).indexOf(URL_PREFIX) === 0) { return P.__iswdOpenFull(String(url)); }
+      if (url && String(url).indexOf(URL_PREFIX) === 0) {
+        var target = String(url);
+        try {
+          var u = new URL(target);
+          var tkr = u.searchParams.get("iswd_tk");
+          if (tkr) {
+            var q = new URLSearchParams();
+            q.set("iswd_chart", tkr);
+            ["nm", "buy", "lo", "hi", "sl"].forEach(function (k) {
+              var v = u.searchParams.get("iswd_" + k);
+              if (v) { q.set("iswd_" + k, v); }
+            });
+            target = P.location.href.split("#")[0].split("?")[0] + "?" + q.toString();
+          }
+        } catch (e) {}
+        return P.__iswdOpenFull(target);
+      }
       return orig.apply(P, arguments);
     };
     P.__iswdChartPatched = true;
