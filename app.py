@@ -3360,6 +3360,109 @@ def _popup_market_state(ticker: str) -> dict:
     return out
 
 
+@st.cache_data(ttl=10, show_spinner=False, max_entries=32)
+def _fetch_popup_live_1m(ticker: str, slot: int = 0) -> dict:
+    """Today's 1-minute bars + the real-time price straight from Yahoo (10s cache; `slot` only changes the cache key)."""
+    out: dict = {"rows": [], "price": None, "reg_start": None}
+    tk_l = str(ticker or "").strip().upper()
+    if not tk_l:
+        return out
+    for host_l in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            resp_l = requests.get(
+                f"{host_l}/v8/finance/chart/{quote_plus(tk_l)}?range=1d&interval=1m",
+                headers=OPENINSIDER_HEADERS, timeout=8,
+            )
+            if resp_l.status_code != 200:
+                continue
+            res_l = ((resp_l.json() or {}).get("chart") or {}).get("result") or []
+            if not res_l:
+                continue
+            meta_l = res_l[0].get("meta") or {}
+            gmt_l = int(meta_l.get("gmtoffset") or 0)
+            reg_l = ((meta_l.get("currentTradingPeriod") or {}).get("regular")) or {}
+            ts_l = res_l[0].get("timestamp") or []
+            q_l = (((res_l[0].get("indicators") or {}).get("quote") or [{}])[0]) or {}
+            rows_l: list[dict] = []
+            for i_l, t_l in enumerate(ts_l):
+                try:
+                    o_l, h_l, l_l, c_l = q_l["open"][i_l], q_l["high"][i_l], q_l["low"][i_l], q_l["close"][i_l]
+                    if None in (o_l, h_l, l_l, c_l):
+                        continue
+                    rows_l.append({
+                        "t": pd.to_datetime(int(t_l) + gmt_l, unit="s"),
+                        "open": float(o_l), "high": float(h_l), "low": float(l_l), "close": float(c_l),
+                        "volume": float((q_l.get("volume") or [0] * len(ts_l))[i_l] or 0),
+                    })
+                except Exception:
+                    continue
+            px_l = _safe_float(meta_l.get("regularMarketPrice"))
+            if not (px_l and px_l > 0) and rows_l:
+                px_l = rows_l[-1]["close"]
+            out.update(
+                rows=rows_l,
+                price=float(px_l) if px_l and px_l > 0 else None,
+                reg_start=(int(reg_l["start"]) + gmt_l) if reg_l.get("start") else None,
+            )
+            if rows_l or out["price"]:
+                return out
+        except Exception:
+            continue
+    return out
+
+
+def _popup_apply_live_bars(pdf: "pd.DataFrame", live: dict, interval: str) -> "pd.DataFrame":
+    """Fold today's 1-minute bars into the chart candles of the chosen timeframe (updates the forming candle,
+    and adds the new one when a new hour / day / week / month has started)."""
+    rows_a = (live or {}).get("rows") or []
+    if not rows_a or pdf is None or pdf.empty:
+        return pdf
+    reg_start = (live or {}).get("reg_start")
+    buckets: dict = {}
+    for r_a in rows_a:
+        t_a = pd.Timestamp(r_a["t"])
+        if interval in ("1h", "60m"):
+            if reg_start is not None:
+                base_a = pd.Timestamp(int(reg_start), unit="s")
+                b_a = base_a + ((t_a - base_a) // pd.Timedelta(hours=1)) * pd.Timedelta(hours=1)
+            else:
+                b_a = t_a.floor("h")
+        elif interval == "1d":
+            b_a = t_a.normalize()
+        elif interval == "1wk":
+            b_a = t_a.normalize() - pd.Timedelta(days=int(t_a.weekday()))
+        elif interval == "1mo":
+            b_a = t_a.normalize().replace(day=1)
+        else:
+            return pdf
+        cur = buckets.get(b_a)
+        if cur is None:
+            buckets[b_a] = {"open": r_a["open"], "high": r_a["high"], "low": r_a["low"],
+                            "close": r_a["close"], "volume": r_a["volume"]}
+        else:
+            cur["high"] = max(cur["high"], r_a["high"])
+            cur["low"] = min(cur["low"], r_a["low"])
+            cur["close"] = r_a["close"]
+            cur["volume"] += r_a["volume"]
+    df_a = pdf.copy()
+    new_rows: list[dict] = []
+    last_t_a = df_a["time"].iloc[-1]
+    for b_a in sorted(buckets):
+        v_a = buckets[b_a]
+        hit_a = df_a.index[df_a["time"] == b_a]
+        if len(hit_a):
+            i_a = hit_a[0]
+            df_a.loc[i_a, "high"] = max(float(df_a.loc[i_a, "high"]), v_a["high"])
+            df_a.loc[i_a, "low"] = min(float(df_a.loc[i_a, "low"]), v_a["low"])
+            df_a.loc[i_a, "close"] = v_a["close"]
+            df_a.loc[i_a, "volume"] = max(float(df_a.loc[i_a, "volume"] or 0), v_a["volume"])
+        elif b_a > last_t_a:
+            new_rows.append({"time": b_a, **v_a})
+    if new_rows:
+        df_a = pd.concat([df_a, pd.DataFrame(new_rows)], ignore_index=True)
+    return df_a.sort_values("time").reset_index(drop=True)
+
+
 def _popup_norm(val) -> str:
     return re.sub(r"\s+", " ", str(val or "")).strip().upper()
 
@@ -4092,10 +4195,18 @@ if _popup_tk:
     _pdf["time"] = pd.to_datetime(_pdf["time"])
     _live_px = None
     if _mkt_open:
+        # real-time 1-minute bars -> update the forming candle / add the new candle (every refresh)
         try:
-            _live_px = fetch_live_price(_popup_tk)
+            _live_1m = _fetch_popup_live_1m(_popup_tk, _slot)
+            _pdf = _popup_apply_live_bars(_pdf, _live_1m, _tf_cfg["interval"])
+            _live_px = _live_1m.get("price")
         except Exception:
             _live_px = None
+        if not (_live_px and _live_px > 0):
+            try:
+                _live_px = fetch_live_price(_popup_tk)
+            except Exception:
+                _live_px = None
         if _live_px and _live_px > 0:
             _li = _pdf.index[-1]
             _pdf.loc[_li, "close"] = float(_live_px)
@@ -4272,17 +4383,22 @@ document.getElementById("fs").onclick = function () {
     if _show_sb and _lv.get("sl"):
         _popup_hline(_lv["sl"], "#ef4444", 1.6, "dot", f"SL {_lv['sl']:,.2f}", 11, False)
 
-    # ---- pre-market line (orange) when pre-market data exists, otherwise the last price line
-    try:
-        _pm_data = fetch_premarket_data(_popup_tk, _premarket_slot())
-    except Exception:
-        _pm_data = None
-    if _pm_data and float(_pm_data.get("pre") or 0) > 0:
-        _pm_px = float(_pm_data["pre"])
-        _popup_hline(_pm_px, "#fb923c", 1.1, "dash", f"Pre-market - {_pm_px:,.2f}", 12, True)
+    # ---- market OPEN: thin pink live-price line (moves with every refresh).
+    #      market not open: pre-market line (orange) when pre-market data exists, otherwise the last price line
+    if _mkt_open and _live_px and float(_live_px) > 0:
+        _lv_px = float(_live_px)
+        _popup_hline(_lv_px, "#ec4899", 1.0, "solid", f"Live - {_lv_px:,.2f}", 12, True)
     else:
-        _lp_px = float(_last_p["close"])
-        _popup_hline(_lp_px, "#cbd5e1", 1.1, "dash", f"Last price - {_lp_px:,.2f}", 12, True)
+        try:
+            _pm_data = fetch_premarket_data(_popup_tk, _premarket_slot())
+        except Exception:
+            _pm_data = None
+        if _pm_data and float(_pm_data.get("pre") or 0) > 0:
+            _pm_px = float(_pm_data["pre"])
+            _popup_hline(_pm_px, "#fb923c", 1.1, "dash", f"Pre-market - {_pm_px:,.2f}", 12, True)
+        else:
+            _lp_px = float(_last_p["close"])
+            _popup_hline(_lp_px, "#cbd5e1", 1.1, "dash", f"Last price - {_lp_px:,.2f}", 12, True)
 
     # ---- my position: average buy price, current price and the % change between them
     _my_pl_box = None
