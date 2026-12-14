@@ -4012,6 +4012,7 @@ _POPUP_TBL_MAP = [
 _POPUP_EXT_OPTS = [
     "Bollinger Bands", "EMA 9 / 21", "52W High / Low", "Fibonacci", "Pivot Points",
     "Ichimoku Cloud", "Donchian Channel", "Parabolic SAR", "Supertrend", "Stochastic",
+    "Movement Pattern",
 ]
 
 
@@ -4126,6 +4127,553 @@ def _popup_indicators(pdf: pd.DataFrame) -> dict:
     out["st_bull"] = pd.Series(np.where(st_up, st_v, np.nan), index=pdf.index)
     out["st_bear"] = pd.Series(np.where(~st_up, st_v, np.nan), index=pdf.index)
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Popup chart: "Movement Pattern" button
+#   Inverted Head & Shoulders + Bullish Pennant (clickable, Target labels, style panel)
+#   + Fibonacci 61.8% line + Supply zones + Support / Shelf / Base-floor zones
+# ---------------------------------------------------------------------------------------------
+def _mp_zigzag(hv, lv, dev: float) -> list:
+    """Swing pivots [(bar index, price, 'H' | 'L'), ...]; the last one is the still-forming swing."""
+    n = len(hv)
+    piv: list = []
+    if n < 3:
+        return piv
+    hi_i, hi_p = 0, float(hv[0])
+    lo_i, lo_p = 0, float(lv[0])
+    direction = 0
+    for i in range(1, n):
+        h_i, l_i = float(hv[i]), float(lv[i])
+        if direction == 0:
+            if h_i > hi_p:
+                hi_i, hi_p = i, h_i
+            if l_i < lo_p:
+                lo_i, lo_p = i, l_i
+            if hi_p > 0 and (hi_p - l_i) >= dev * hi_p and hi_i < i:
+                piv.append((hi_i, hi_p, "H"))
+                direction = -1
+                lo_i, lo_p = i, l_i
+            elif lo_p > 0 and (h_i - lo_p) >= dev * lo_p and lo_i < i:
+                piv.append((lo_i, lo_p, "L"))
+                direction = 1
+                hi_i, hi_p = i, h_i
+        elif direction == 1:
+            if h_i > hi_p:
+                hi_i, hi_p = i, h_i
+            elif (hi_p - l_i) >= dev * hi_p:
+                piv.append((hi_i, hi_p, "H"))
+                direction = -1
+                lo_i, lo_p = i, l_i
+        else:
+            if l_i < lo_p:
+                lo_i, lo_p = i, l_i
+            elif (h_i - lo_p) >= dev * lo_p:
+                piv.append((lo_i, lo_p, "L"))
+                direction = 1
+                hi_i, hi_p = i, h_i
+    if direction == 1:
+        piv.append((hi_i, hi_p, "H"))
+    elif direction == -1:
+        piv.append((lo_i, lo_p, "L"))
+    return piv
+
+
+def _popup_movement_patterns(pdf: pd.DataFrame, ind: dict, intraday: bool) -> dict:
+    """Detect the Movement-Pattern group on the loaded candles. Returns a JSON-friendly dict for the chart overlay."""
+    import numpy as np
+
+    out: dict = {"ihs": None, "pen": None, "fib": None, "supply": [], "support": [], "note": ""}
+    n_all = len(pdf)
+    if n_all < 30:
+        out["note"] = "Movement Pattern: not enough candles"
+        return out
+    m = min(n_all, 260)
+    off = n_all - m
+    cl_s = pd.to_numeric(pdf["close"], errors="coerce").astype(float).iloc[off:].ffill().bfill()
+    hv = pd.to_numeric(pdf["high"], errors="coerce").astype(float).iloc[off:].fillna(cl_s).values
+    lv = pd.to_numeric(pdf["low"], errors="coerce").astype(float).iloc[off:].fillna(cl_s).values
+    cv = cl_s.values
+    tms = pd.to_datetime(pdf["time"]).iloc[off:].reset_index(drop=True)
+    t_fmt = "%Y-%m-%d %H:%M:%S" if intraday else "%Y-%m-%d"
+
+    def ts(i) -> str:
+        return tms.iloc[int(i)].strftime(t_fmt)
+
+    def fl(v) -> float:
+        return float(round(float(v), 4))
+
+    def zf(v: float) -> str:
+        return f"{v:,.0f}" if abs(v) >= 100 else f"{v:,.2f}"
+
+    last_c = float(cv[-1])
+    try:
+        atr_v = pd.to_numeric(ind["atr"], errors="coerce").iloc[off:].values
+        atr_pct = float(np.nanmedian((atr_v / cv)[-120:]))
+    except Exception:
+        atr_pct = float("nan")
+    if not np.isfinite(atr_pct):
+        atr_pct = 0.02
+    dev = min(0.15, max(0.01 if intraday else 0.04, 2.6 * atr_pct))
+    piv = _mp_zigzag(hv, lv, dev)
+    ihs_found = None
+    pen_found = None
+
+    # ---------------- Inverted Head & Shoulders ----------------
+    for k in range(len(piv) - 1, 3, -1):
+        rs, h2, hd, h1, ls = piv[k], piv[k - 1], piv[k - 2], piv[k - 3], piv[k - 4]
+        if not (rs[2] == "L" and h2[2] == "H" and hd[2] == "L" and h1[2] == "H" and ls[2] == "L"):
+            continue
+        if not (hd[1] < ls[1] * 0.99 and hd[1] < rs[1] * 0.99):
+            continue
+        if abs(ls[1] - rs[1]) / ((ls[1] + rs[1]) / 2.0) > 0.22:
+            continue
+        if h1[1] <= 0 or abs(h2[1] - h1[1]) / h1[1] > 0.15:
+            continue
+        neck_avg = (h1[1] + h2[1]) / 2.0
+        if (neck_avg - hd[1]) / neck_avg < max(0.06, dev * 1.2):
+            continue
+        if rs[0] < m * 0.35:
+            continue
+        if float(np.min(lv[ls[0]: rs[0] + 1])) < hd[1] * 0.995:
+            continue
+        if float(np.min(lv[rs[0]:])) < hd[1]:
+            continue
+        slope = (h2[1] - h1[1]) / max(1, h2[0] - h1[0])
+        n_end = h1[1] + slope * ((m - 1) - h1[0])
+        if n_end <= 0 or abs(n_end / neck_avg - 1.0) > 0.2:
+            continue
+        ihs_found = dict(rs=rs, h2=h2, hd=hd, h1=h1, ls=ls,
+                         p0=(piv[k - 5] if k >= 5 else None), slope=slope, n_end=n_end)
+        break
+
+    if ihs_found:
+        f_ = ihs_found
+        rs, h2, hd, h1, ls, p0 = f_["rs"], f_["h2"], f_["hd"], f_["h1"], f_["ls"], f_["p0"]
+        neck_at = lambda i: h1[1] + f_["slope"] * (i - h1[0])
+        n_end = f_["n_end"]
+        depth = neck_at(hd[0]) - hd[1]
+        target = n_end + depth
+        path = ([[ts(p0[0]), fl(p0[1])]] if p0 else []) + [
+            [ts(ls[0]), fl(ls[1])], [ts(h1[0]), fl(h1[1])], [ts(hd[0]), fl(hd[1])]]
+        tail = [[ts(h2[0]), fl(h2[1])], [ts(rs[0]), fl(rs[1])]]
+        fill = list(path) + tail + [[ts(m - 1), fl(n_end)], [ts(ls[0]), fl(neck_at(ls[0]))]]
+        if last_c > n_end:
+            status = f"Broke above the neckline ({n_end:,.2f})"
+        else:
+            status = f"Below the neckline by {(n_end / last_c - 1) * 100:.1f}% (neckline {n_end:,.2f})"
+        out["ihs"] = {
+            "path": path, "tail": tail, "dots": path + tail, "fill": fill,
+            "neck": [[ts(ls[0]), fl(neck_at(ls[0]))], [ts(m - 1), fl(n_end)]],
+            "labels": [
+                {"t": ts(ls[0]), "y": fl(ls[1]), "text": "Left Shoulder"},
+                {"t": ts(hd[0]), "y": fl(hd[1]), "text": "Head"},
+                {"t": ts(rs[0]), "y": fl(rs[1]), "text": "Right Shoulder"},
+            ],
+            "target": fl(target), "xe": ts(m - 1), "yb": fl(n_end), "status": status,
+        }
+
+    # ---------------- Bullish Pennant (flag-pole + converging consolidation) ----------------
+    cands = []
+    for k in range(len(piv) - 2, 0, -1):
+        H, Lp = piv[k], piv[k - 1]
+        if H[2] != "H" or Lp[2] != "L" or Lp[1] <= 0:
+            continue
+        pole = H[1] - Lp[1]
+        if pole / Lp[1] < max(dev * 1.8, 0.03):
+            continue
+        cons = (m - 1) - H[0]
+        if cons < 5 or cons > 60:
+            continue
+        ch, cl2 = hv[H[0] + 1:], lv[H[0] + 1:]
+        if float(np.max(ch)) > H[1] * 1.005 or float(np.min(cl2)) < H[1] - 0.7 * pole:
+            continue
+        half = max(2, len(ch) // 2)
+        r1 = float(np.max(ch[:half]) - np.min(cl2[:half]))
+        r2 = float(np.max(ch[half:]) - np.min(cl2[half:])) if len(ch) > half else r1
+        if r1 <= 0 or r2 > 0.9 * r1:
+            continue
+        after = piv[k + 1:]
+        a_h = [p for p in after if p[2] == "H"]
+        a_l = [p for p in after if p[2] == "L"]
+        comp_h = [p for p in a_h if p[0] < m - 3 and p[0] > H[0]]
+        u2 = comp_h[-1] if comp_h else None
+        if u2 is None or not a_l:
+            continue
+        up_slope = (u2[1] - H[1]) / (u2[0] - H[0])
+        if up_slope > 0.002 * H[1]:
+            continue
+        u_end = H[1] + up_slope * ((m - 1) - H[0])
+        l1 = a_l[0]
+        comp_l = [p for p in a_l if p[0] < m - 1]
+        l2 = comp_l[-1] if comp_l else l1
+        low_slope = (l2[1] - l1[1]) / (l2[0] - l1[0]) if l2[0] > l1[0] else 0.0
+        if low_slope < -0.003 * l1[1]:
+            continue
+        l_end = l1[1] + low_slope * ((m - 1) - l1[0])
+        l_at_h = l1[1] + low_slope * (H[0] - l1[0])
+        w_start, w_end = H[1] - l_at_h, u_end - l_end
+        if w_start <= 0 or w_end <= 0 or w_end > 0.85 * w_start:
+            continue
+        if last_c < l_end * 0.98:
+            continue
+        cands.append(dict(H=H, Lp=Lp, pole=pole, after=after, l1=l1, u_end=u_end, l_end=l_end))
+    if cands:
+        pen_found = max(cands, key=lambda c_: (c_["pole"] / c_["Lp"][1], c_["H"][0]))
+
+    if pen_found:
+        H, Lp, pole, after, l1 = pen_found["H"], pen_found["Lp"], pen_found["pole"], pen_found["after"], pen_found["l1"]
+        u_end, l_end = pen_found["u_end"], pen_found["l_end"]
+        path = [[ts(Lp[0]), fl(Lp[1])], [ts(H[0]), fl(H[1])]] + [[ts(p[0]), fl(p[1])] for p in after]
+        if after and after[-1][0] < m - 1:
+            path.append([ts(m - 1), fl(last_c)])
+        if last_c > u_end:
+            status = f"Broke above the upper trend-line ({u_end:,.2f})"
+        elif last_c < l_end:
+            status = f"Broke below the lower trend-line ({l_end:,.2f})"
+        else:
+            status = f"Inside the pennant - upper line {u_end:,.2f} / lower line {l_end:,.2f}"
+        out["pen"] = {
+            "path": path, "dots": path,
+            "upper": [[ts(H[0]), fl(H[1])], [ts(m - 1), fl(u_end)]],
+            "lower": [[ts(l1[0]), fl(l1[1])], [ts(m - 1), fl(l_end)]],
+            "fill": [[ts(H[0]), fl(H[1])], [ts(m - 1), fl(u_end)], [ts(m - 1), fl(l_end)], [ts(l1[0]), fl(l1[1])]],
+            "labels": [{"t": ts(H[0]), "y": fl(H[1]), "text": "Bullish Pennant"}],
+            "target": fl(u_end + pole), "xe": ts(m - 1), "yb": fl(u_end), "status": status,
+        }
+
+    # ---------------- Fibonacci 61.8% of the main swing ----------------
+    hi_i, lo_i = int(np.argmax(hv)), int(np.argmin(lv))
+    sw_hi, sw_lo = float(hv[hi_i]), float(lv[lo_i])
+    if sw_hi > sw_lo > 0 and abs(hi_i - lo_i) >= 5:
+        lvl = (sw_hi - 0.618 * (sw_hi - sw_lo)) if lo_i < hi_i else (sw_lo + 0.618 * (sw_hi - sw_lo))
+        out["fib"] = {"y": fl(lvl), "label": f"61.8% Fib {zf(lvl)}"}
+
+    # ---------------- Supply zones (overhead swing highs) ----------------
+    zones: list = []
+    for p in sorted([p_ for p_ in piv if p_[2] == "H" and p_[1] > last_c * 1.02], key=lambda p_: p_[1]):
+        if zones and p[1] <= zones[-1]["hi"] * 1.04:
+            zones[-1]["hi"] = max(zones[-1]["hi"], p[1])
+            continue
+        zones.append({"lo": p[1] * 0.95, "hi": p[1]})
+    out["supply"] = [{"lo": fl(z["lo"]), "hi": fl(z["hi"])} for z in zones[:2]]
+
+    # ---------------- Support: Shelf / month lows / Base floor ----------------
+    lows = sorted([p for p in piv if p[2] == "L" and p[1] < last_c * 0.995], key=lambda p_: p_[1])
+    groups: list = []
+    for p in lows:
+        if groups and p[1] <= groups[-1]["hi"] * 1.03:
+            groups[-1]["hi"] = max(groups[-1]["hi"], p[1])
+            groups[-1]["idx"] = max(groups[-1]["idx"], p[0])
+            groups[-1]["n"] += 1
+            continue
+        groups.append({"lo": p[1], "hi": p[1], "idx": p[0], "n": 1})
+    if groups:
+        g_base = groups[0]
+        g_shelf = max(groups, key=lambda g_: g_["idx"])
+        picks = []
+        for g_ in groups:
+            if g_ is g_base:
+                nm_s, lo_z, hi_z = "Base floor", g_["lo"] * 0.97, g_["lo"] * 0.995
+            elif g_ is g_shelf:
+                nm_s, lo_z = "Shelf", g_["lo"]
+                hi_z = g_["hi"] * (1.004 if g_["n"] > 1 else 1.014)
+            else:
+                nm_s = tms.iloc[g_["idx"]].strftime("%d %b" if intraday else "%b") + " lows"
+                lo_z, hi_z = g_["lo"] * 0.996, g_["hi"] * 1.004
+            picks.append((nm_s, lo_z, hi_z))
+        for nm_s, lo_z, hi_z in picks[:4]:
+            out["support"].append({
+                "y": fl((lo_z + hi_z) / 2.0), "lo": fl(lo_z), "hi": fl(hi_z),
+                "label": f"{nm_s} {zf(lo_z)}\u2013{zf(hi_z)}",
+            })
+
+    if not out["ihs"] and not out["pen"]:
+        out["note"] = f"Movement Pattern: no Inverted Head & Shoulders / Bullish Pennant found in the last {m} candles"
+    return out
+
+
+_POPUP_PATTERN_JS = r"""
+<script>
+(function () {
+  var D, P;
+  try { P = window.parent; D = P.document; } catch (e) { return; }
+  var ME = 'mp' + Math.random().toString(36).slice(2);
+  P.__iswdMPOwner = ME;
+  var NS = 'http://www.w3.org/2000/svg';
+  var KEY = 'iswd_mp_style_v1';
+  var WIDTHS = [1, 2, 3, 4.5];
+  var DASHES = ['', '8 5', '2 4'];
+  var TITLE = {ihs: 'Inverted Head and Shoulders', pen: 'Bullish Pennant'};
+  var ST = {
+    ihs: {color: '#4caf50', width: 1, dash: 0, fill: 16, labels: true, price: false},
+    pen: {color: '#00897b', width: 1, dash: 0, fill: 16, labels: true, price: false}
+  };
+  try {
+    var sv = JSON.parse(P.localStorage.getItem(KEY) || 'null');
+    if (sv) { ['ihs', 'pen'].forEach(function (k) { if (sv[k]) { for (var f in sv[k]) { ST[k][f] = sv[k][f]; } } }); }
+  } catch (e) {}
+  function save() { try { P.localStorage.setItem(KEY, JSON.stringify(ST)); } catch (e) {} }
+
+  var SEL = null, panel = null, panelKey = null, svg = null, gdCur = null, lastSig = '', dx0 = 0, dy0 = 0, iv = null;
+  var c2d = null;
+  try { c2d = D.createElement('canvas').getContext('2d'); } catch (e) { c2d = null; }
+  function tw(t) {
+    if (c2d) { c2d.font = '600 11px Arial'; return c2d.measureText(t).width; }
+    return String(t).length * 6.4;
+  }
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+  function fmtP(v) { return Number(v).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+
+  function getMeta(gd) {
+    var m = gd.layout && gd.layout.meta;
+    if (!m && gd._fullLayout) { m = gd._fullLayout.meta; }
+    return (m && m.iswd_mp) ? m.iswd_mp : null;
+  }
+
+  // ---------------------------------------------------------------- overlay svg (lives inside the plotly container)
+  function ensureSvg(gd) {
+    var host = gd.querySelector('.svg-container') || gd;
+    if (svg && svg.parentNode === host) { return svg; }
+    if (svg && svg.parentNode) { svg.parentNode.removeChild(svg); }
+    svg = D.createElementNS(NS, 'svg');
+    svg.setAttribute('data-iswd-mp', '1');
+    svg.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:hidden;z-index:5;';
+    svg.addEventListener('click', function (e) {
+      var t = e.target;
+      while (t && t !== svg) {
+        var k = t.getAttribute && t.getAttribute('data-sel');
+        if (k) { e.stopPropagation(); selectPattern(k, e.clientX, e.clientY); return; }
+        t = t.parentNode;
+      }
+    });
+    host.appendChild(svg);
+    lastSig = '';
+    return svg;
+  }
+
+  function render(gd, force) {
+    gd = gd || gdCur; if (!gd) { return; }
+    var fl = gd._fullLayout, meta = getMeta(gd);
+    if (!meta || !fl || !fl.xaxis || !fl.yaxis || !fl.yaxis.range) {
+      if (svg && svg.parentNode) { svg.parentNode.removeChild(svg); }
+      svg = null; lastSig = '';
+      if (panel) { closePanel(); }
+      SEL = null;
+      return;
+    }
+    var xa = fl.xaxis, ya = fl.yaxis;
+    var sig = [xa._offset, xa._length, ya._offset, ya._length, String(xa.range), String(ya.range), SEL, JSON.stringify(ST), JSON.stringify(meta)].join('|');
+    var s = ensureSvg(gd);
+    if (!force && sig === lastSig && s.firstChild) { return; }
+    lastSig = sig;
+
+    var rg = ya.range, span = rg[1] - rg[0];
+    var L = xa._offset, R = xa._offset + xa._length, T = ya._offset, B = ya._offset + ya._length;
+    function X(t) { try { return xa._offset + xa.d2p(t); } catch (e) { return NaN; } }
+    function Y(v) { return T + ((rg[1] - v) / span) * ya._length; }
+    function XY(arr) {
+      var r = [];
+      (arr || []).forEach(function (p) { var x = X(p[0]), y = Y(p[1]); if (isFinite(x) && isFinite(y)) { r.push([x, y]); } });
+      return r;
+    }
+    function pstr(a) { return a.map(function (q) { return q[0].toFixed(1) + ',' + q[1].toFixed(1); }).join(' '); }
+    function pill(txt, x, y, col, key, anchor, glow) {
+      var w = tw(txt) + 14, h = 18;
+      var x0 = anchor === 'left' ? x : (anchor === 'right' ? x - w : x - w / 2);
+      return '<g data-sel="' + key + '" style="pointer-events:all;cursor:pointer">' +
+        '<rect data-sel="' + key + '" x="' + x0.toFixed(1) + '" y="' + (y - h / 2).toFixed(1) + '" width="' + w.toFixed(1) + '" height="' + h + '" rx="3" fill="' + col +
+        '" stroke="' + (glow ? '#ffffff' : 'rgba(255,255,255,0.22)') + '" stroke-width="' + (glow ? 1.4 : 1) + '"' + (glow ? ' filter="url(#iswd_mp_glow)"' : '') + '/>' +
+        '<text data-sel="' + key + '" x="' + (x0 + w / 2).toFixed(1) + '" y="' + (y + 0.5).toFixed(1) + '" text-anchor="middle" dominant-baseline="central" fill="#ffffff" font-size="11" font-weight="600" font-family="Arial,sans-serif" style="pointer-events:none">' + esc(txt) + '</text></g>';
+    }
+    function ltext(txt, x, y, col, anchor) {
+      return '<text x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" text-anchor="' + (anchor || 'end') + '" fill="' + col + '" font-size="11" font-family="Arial,sans-serif" paint-order="stroke" stroke="#0f172a" stroke-width="3" stroke-linejoin="round" style="pointer-events:none">' + esc(txt) + '</text>';
+    }
+    function lineAttr(k, sel) {
+      var st = ST[k];
+      return 'fill="none" stroke="' + st.color + '" stroke-width="' + WIDTHS[st.width] + '" stroke-linejoin="round" stroke-linecap="round"' +
+        (DASHES[st.dash] ? ' stroke-dasharray="' + DASHES[st.dash] + '"' : '') + (sel ? ' filter="url(#iswd_mp_glow)"' : '');
+    }
+    function hitLine(k, a) {
+      return '<polyline data-sel="' + k + '" points="' + pstr(a) + '" fill="none" stroke="rgba(0,0,0,0)" stroke-width="12" style="pointer-events:stroke;cursor:pointer"/>';
+    }
+
+    var zones = [], fills = [], lines = [], tops = [];
+
+    // ---- supply zones (red), support / shelf / base floor (green), Fibonacci 61.8% (red)
+    (meta.supply || []).forEach(function (z) {
+      var y1 = Y(z.hi), y2 = Y(z.lo);
+      zones.push('<rect x="' + L + '" y="' + y1.toFixed(1) + '" width="' + (R - L) + '" height="' + Math.max(1, y2 - y1).toFixed(1) +
+        '" fill="rgba(239,68,68,0.13)" stroke="rgba(239,68,68,0.35)" stroke-width="1" stroke-dasharray="1 3" style="pointer-events:none"/>');
+    });
+    (meta.support || []).forEach(function (z) {
+      var y1 = Y(z.hi), y2 = Y(z.lo), ym = Y(z.y);
+      zones.push('<rect x="' + L + '" y="' + y1.toFixed(1) + '" width="' + (R - L) + '" height="' + Math.max(1, y2 - y1).toFixed(1) + '" fill="rgba(34,197,94,0.10)" style="pointer-events:none"/>');
+      zones.push('<line x1="' + L + '" y1="' + ym.toFixed(1) + '" x2="' + R + '" y2="' + ym.toFixed(1) + '" stroke="#22c55e" stroke-width="1" stroke-dasharray="6 4" opacity="0.85" style="pointer-events:none"/>');
+      zones.push(ltext(z.label, R - 8, ym - 4, '#22c55e'));
+    });
+    if (meta.fib) {
+      var yf = Y(meta.fib.y);
+      zones.push('<line x1="' + L + '" y1="' + yf.toFixed(1) + '" x2="' + R + '" y2="' + yf.toFixed(1) + '" stroke="#ef4444" stroke-width="1" stroke-dasharray="5 4" opacity="0.9" style="pointer-events:none"/>');
+      zones.push(ltext(meta.fib.label, R - 8, yf - 4, '#ef4444'));
+    }
+    if (meta.note) { zones.push(ltext(meta.note, L + 10, T + 16, '#94a3b8', 'start')); }
+
+    // ---- one pattern (Inverted Head & Shoulders / Bullish Pennant)
+    function drawPattern(k, o, hasPen) {
+      var st = ST[k], sel = SEL === k, col = st.color;
+      var poly = XY(o.fill);
+      if (poly.length > 2 && st.fill > 0) {
+        fills.push('<polygon points="' + pstr(poly) + '" fill="' + col + '" fill-opacity="' + (st.fill / 100) + '" stroke="none" style="pointer-events:none"/>');
+      }
+      if (o.neck) {
+        var nk = XY(o.neck);
+        if (nk.length === 2) {
+          lines.push('<polyline points="' + pstr(nk) + '" fill="none" stroke="' + col + '" stroke-width="1.6" stroke-dasharray="2 4" stroke-linecap="round" opacity="0.9" style="pointer-events:none"/>');
+        }
+      }
+      var main = XY(k === 'ihs' && !hasPen ? (o.path || []).concat(o.tail || []) : o.path);
+      if (main.length > 1) { lines.push('<polyline points="' + pstr(main) + '" ' + lineAttr(k, sel) + ' style="pointer-events:none"/>' + hitLine(k, main)); }
+      if (k === 'pen') {
+        ['upper', 'lower'].forEach(function (nm) {
+          var a = XY(o[nm]);
+          if (a.length === 2) { lines.push('<polyline points="' + pstr(a) + '" ' + lineAttr(k, sel) + ' style="pointer-events:none"/>' + hitLine(k, a)); }
+        });
+      }
+      // measured-move target: dotted vertical from the breakout level + dotted stub + "Target" label
+      var xe = X(o.xe), yb = Y(o.yb), yt = Y(o.target);
+      if (isFinite(xe) && isFinite(yb) && isFinite(yt)) {
+        lines.push('<polyline points="' + xe.toFixed(1) + ',' + yb.toFixed(1) + ' ' + xe.toFixed(1) + ',' + yt.toFixed(1) + ' ' + (xe + 26).toFixed(1) + ',' + yt.toFixed(1) +
+          '" fill="none" stroke="' + col + '" stroke-width="1.8" stroke-dasharray="2 4" stroke-linecap="round" style="pointer-events:none"/>');
+        if (st.labels) { tops.push(pill('Target' + (st.price ? ' ' + fmtP(o.target) : ''), xe + 26, yt, col, k, 'left', sel)); }
+      }
+      if (st.labels) {
+        (o.labels || []).forEach(function (lb) {
+          var x = X(lb.t), y = Y(lb.y);
+          if (!isFinite(x) || !isFinite(y)) { return; }
+          tops.push(pill(lb.text, x, k === 'pen' ? y - 17 : y + 17, col, k, 'center', sel));
+        });
+      }
+      if (sel) {
+        XY(o.dots || []).forEach(function (q) {
+          tops.push('<circle cx="' + q[0].toFixed(1) + '" cy="' + q[1].toFixed(1) + '" r="3.6" fill="#ffffff" stroke="' + col + '" stroke-width="1.5" style="pointer-events:none"/>');
+        });
+      }
+    }
+    if (meta.ihs) { drawPattern('ihs', meta.ihs, !!meta.pen); }
+    if (meta.pen) { drawPattern('pen', meta.pen, true); }
+
+    var defs = '<defs><filter id="iswd_mp_glow" filterUnits="userSpaceOnUse" x="' + L + '" y="' + T + '" width="' + (R - L) + '" height="' + (B - T) + '">' +
+      '<feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>' +
+      '<clipPath id="iswd_mp_clip"><rect x="' + L + '" y="' + T + '" width="' + (R - L) + '" height="' + (B - T) + '"/></clipPath></defs>';
+    s.innerHTML = defs + '<g clip-path="url(#iswd_mp_clip)">' + zones.join('') + fills.join('') + lines.join('') + tops.join('') + '</g>';
+  }
+
+  // ---------------------------------------------------------------- style panel (click a pattern or its Target)
+  function closePanel() { if (panel && panel.parentNode) { panel.parentNode.removeChild(panel); } panel = null; panelKey = null; }
+  function upd(k, patch) { for (var f in patch) { ST[k][f] = patch[f]; } save(); render(gdCur, true); }
+  function selectPattern(k, cx, cy) { SEL = k; render(gdCur, true); openPanel(k, cx, cy); }
+
+  function openPanel(k, cx, cy) {
+    closePanel();
+    var st = ST[k];
+    var el = D.createElement('div');
+    el.id = 'iswd_mp_panel';
+    el.style.cssText = 'position:fixed;z-index:10001;width:236px;box-sizing:border-box;background:#1c1c1e;border:1px solid #3a3a3c;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.65);padding:12px 14px 10px 14px;color:#e5e7eb;font:13px/1.25 Arial,sans-serif;user-select:none;';
+    var row = 'display:flex;align-items:center;justify-content:space-between;margin-top:12px;';
+    var btn = 'width:31px;height:26px;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;margin:0;color:#cbd5e1;';
+    var wb = '', db = '';
+    for (var i = 0; i < 4; i++) {
+      wb += '<button type="button" data-i="' + i + '" style="' + btn + '"><span style="display:block;width:18px;height:' + WIDTHS[i] + 'px;background:#cbd5e1;border-radius:1px"></span></button>';
+    }
+    ['solid', 'dashed', 'dotted'].forEach(function (nm, j) {
+      db += '<button type="button" data-i="' + j + '" style="' + btn + '"><span style="display:block;width:18px;height:0;border-top:2px ' + nm + ' #cbd5e1"></span></button>';
+    });
+    el.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px">' +
+        '<span id="mp_dot" style="width:9px;height:9px;border-radius:50%;background:' + st.color + ';flex:none"></span>' +
+        '<b style="flex:1;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + TITLE[k] + '">' + TITLE[k] + '</b>' +
+        '<span id="mp_x" style="cursor:pointer;color:#9ca3af;font-size:15px;line-height:1;padding:0 2px">&#x2715;</span></div>' +
+      '<div style="' + row + '"><span>Color</span><label id="mp_sw" style="position:relative;display:block;width:22px;height:22px;border-radius:5px;background:' + st.color + ';cursor:pointer">' +
+        '<input id="mp_col" type="color" value="' + st.color + '" style="position:absolute;left:0;top:0;width:100%;height:100%;opacity:0;cursor:pointer;border:0;padding:0"></label></div>' +
+      '<div style="' + row + '"><span>Width</span><div id="mp_w" style="display:flex;gap:0">' + wb + '</div></div>' +
+      '<div style="' + row + '"><span>Line style</span><div id="mp_d" style="display:flex;gap:0">' + db + '</div></div>' +
+      '<div style="' + row + '"><span style="flex:none">Fill opacity</span><input id="mp_f" type="range" min="0" max="100" value="' + st.fill + '" style="flex:1;margin:0 8px;accent-color:#2962ff;min-width:0">' +
+        '<span id="mp_fv" style="width:34px;text-align:right;color:#9ca3af;font-size:12px">' + st.fill + '%</span></div>' +
+      '<label style="' + row + 'justify-content:flex-start;gap:8px;cursor:pointer"><input id="mp_lb" type="checkbox" style="accent-color:#2962ff;margin:0;width:15px;height:15px">Labels</label>' +
+      '<label id="mp_pl" style="display:flex;align-items:center;gap:8px;margin:10px 0 0 22px;cursor:pointer"><input id="mp_pr" type="checkbox" style="accent-color:#2962ff;margin:0;width:15px;height:15px">Price on target labels</label>' +
+      '<div style="margin-top:12px;color:#6b7280;font-size:11px">Applies to every pattern of this type</div>';
+    D.body.appendChild(el);
+    panel = el; panelKey = k;
+
+    var vw = P.innerWidth || 1200, vh = P.innerHeight || 800, pw = el.offsetWidth, ph = el.offsetHeight;
+    var left = cx + 24; if (left + pw > vw - 8) { left = cx - pw - 24; } if (left < 8) { left = 8; }
+    var top = Math.min(Math.max(8, cy - 40), Math.max(8, vh - ph - 8));
+    el.style.left = left + 'px'; el.style.top = top + 'px';
+
+    function paint() {
+      var cur = ST[k];
+      [['#mp_w', cur.width], ['#mp_d', cur.dash]].forEach(function (g) {
+        el.querySelectorAll(g[0] + ' button').forEach(function (b, idx, all) {
+          var on = (+b.getAttribute('data-i')) === g[1];
+          b.style.background = on ? '#1e3a6e' : '#2a2a2d';
+          b.style.border = '1px solid ' + (on ? '#2962ff' : '#3a3a3c');
+          b.style.borderRadius = idx === 0 ? '5px 0 0 5px' : (idx === all.length - 1 ? '0 5px 5px 0' : '0');
+          b.style.marginLeft = idx === 0 ? '0' : '-1px';
+          b.style.position = on ? 'relative' : 'static';
+        });
+      });
+      el.querySelector('#mp_lb').checked = !!cur.labels;
+      el.querySelector('#mp_pr').checked = !!cur.price;
+      el.querySelector('#mp_pr').disabled = !cur.labels;
+      el.querySelector('#mp_pl').style.opacity = cur.labels ? '1' : '0.45';
+    }
+    paint();
+    el.querySelector('#mp_x').onclick = function () { SEL = null; closePanel(); render(gdCur, true); };
+    el.querySelector('#mp_col').addEventListener('input', function (e) {
+      var c = e.target.value;
+      el.querySelector('#mp_sw').style.background = c; el.querySelector('#mp_dot').style.background = c;
+      upd(k, {color: c});
+    });
+    el.querySelectorAll('#mp_w button').forEach(function (b) { b.onclick = function () { upd(k, {width: +b.getAttribute('data-i')}); paint(); }; });
+    el.querySelectorAll('#mp_d button').forEach(function (b) { b.onclick = function () { upd(k, {dash: +b.getAttribute('data-i')}); paint(); }; });
+    el.querySelector('#mp_f').addEventListener('input', function (e) {
+      el.querySelector('#mp_fv').textContent = e.target.value + '%';
+      upd(k, {fill: +e.target.value});
+    });
+    el.querySelector('#mp_lb').onchange = function (e) { upd(k, {labels: e.target.checked}); paint(); };
+    el.querySelector('#mp_pr').onchange = function (e) { upd(k, {price: e.target.checked}); paint(); };
+  }
+
+  // ---------------------------------------------------------------- hooks
+  function hook(gd) {
+    gdCur = gd; gd.__iswdMPHook = ME; lastSig = ''; svg = null;
+    function again() { render(gd); }
+    try { gd.on('plotly_afterplot', again); gd.on('plotly_relayouting', again); gd.on('plotly_relayout', again); } catch (e) {}
+    gd.addEventListener('mousedown', function (e) { dx0 = e.clientX; dy0 = e.clientY; }, true);
+    gd.addEventListener('click', function (e) {
+      if (Math.abs(e.clientX - dx0) > 4 || Math.abs(e.clientY - dy0) > 4) { return; }
+      if (svg && svg.contains(e.target)) { return; }
+      if (SEL) { SEL = null; closePanel(); render(gd, true); }
+    });
+  }
+  function tick() {
+    if (P.__iswdMPOwner !== ME) {
+      if (iv) { clearInterval(iv); iv = null; }
+      return;
+    }
+    var gd = D.querySelector('.js-plotly-plot');
+    if (!gd || !gd._fullLayout) { return; }
+    if (gd.__iswdMPHook !== ME) { hook(gd); }
+    render(gd);
+  }
+  try { if (D.__iswdMPKey) { D.removeEventListener('keydown', D.__iswdMPKey); } } catch (e) {}
+  D.__iswdMPKey = function (e) { if (e.key === 'Escape' && SEL) { SEL = null; closePanel(); render(gdCur, true); } };
+  D.addEventListener('keydown', D.__iswdMPKey);
+  iv = setInterval(tick, 400); tick();
+})();
+</script>
+"""
 
 
 _popup_tk = st.query_params.get("iswd_chart")
@@ -4274,7 +4822,7 @@ document.getElementById("fs").onclick = function () {
   })(0);
 };
 </script>
-""" + _popup_crosshair_script(bool(_tf_cfg["intraday"])),
+""" + _popup_crosshair_script(bool(_tf_cfg["intraday"])) + _POPUP_PATTERN_JS,
             height=42,
         )
 
@@ -4313,7 +4861,7 @@ document.getElementById("fs").onclick = function () {
     with _pc_l:
         _sel_tbl = _pop_pick("📊 Table elements (11) — click to show / hide on the chart", _TBL_SHORT, "iswd_pop_tbl")
     with _pc_r:
-        _sel_ext = _pop_pick("➕ Extra indicators (10)", _POPUP_EXT_OPTS, "iswd_pop_ext")
+        _sel_ext = _pop_pick("➕ Extra indicators (11)", _POPUP_EXT_OPTS, "iswd_pop_ext")
     _show_sb = bool(st.session_state.get("iswd_pop_sb", True))
 
     # text of the table cells (same values as the watchlist table) for the chosen table elements
@@ -4421,6 +4969,20 @@ document.getElementById("fs").onclick = function () {
             "text": f"<b>{_my_pct:+.2f}%</b><br>{'+' if _my_amt >= 0 else '-'}${abs(_my_amt):,.0f}",
             "color": _my_col,
         }
+
+    # ---- Movement Pattern (Inverted H&S + Bullish Pennant + Fib 61.8% / supply / support): detect, keep targets in range
+    _mp_data = None
+    if "Movement Pattern" in _sel_ext:
+        try:
+            _mp_data = _popup_movement_patterns(_pdf, _ind, bool(_tf_cfg["intraday"]))
+        except Exception:
+            _mp_data = None
+        if _mp_data:
+            for _mp_k in ("ihs", "pen"):
+                _mp_o = _mp_data.get(_mp_k)
+                if _mp_o:
+                    _line_prices.append(float(_mp_o["target"]))
+                    _line_prices.extend(float(_mp_p[1]) for _mp_p in _mp_o["path"])
 
     # keep every line inside the visible price range
     # (all history since 2019 is loaded; the first view shows only the chosen window)
@@ -4701,6 +5263,8 @@ document.getElementById("fs").onclick = function () {
     except Exception:
         _h_px = 820
     _fig_p.update_layout(height=_h_px)
+    if _mp_data:
+        _fig_p.update_layout(meta=dict(iswd_mp=_mp_data))
     _popup_cfg = {"scrollZoom": True, "displaylogo": False, "responsive": True}
     try:
         st.plotly_chart(_fig_p, use_container_width=True, config=_popup_cfg)
