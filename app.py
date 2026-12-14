@@ -2910,7 +2910,7 @@ def _fetch_popup_ohlc(ticker: str) -> list[dict]:
                     break
             except Exception:
                 continue
-    # lightweight-charts needs unique, ascending dates
+    # chart needs unique, ascending dates
     seen_d: dict[str, dict] = {}
     for r_d in rows:
         seen_d[r_d["time"]] = r_d
@@ -2925,353 +2925,10 @@ def _qp_float(name: str) -> float | None:
         return None
 
 
-_INVESTING_RUNNER_SRC = r'''import os
-import re
-import sys
-import time
-import traceback
-
-from playwright.sync_api import sync_playwright
-
-TICKER = (sys.argv[1] if len(sys.argv) > 1 else "").strip().upper()
-try:
-    BUY = float(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
-except ValueError:
-    BUY = None
-
-URL = "https://www.investing.com/charts/live-charts"
-OUT_DIR = os.path.join("data", "investing_runner")
-os.makedirs(OUT_DIR, exist_ok=True)
-LOG = os.path.join(OUT_DIR, "runner.log")
-_step = [0]
-
-
-def log(msg):
-    line = time.strftime("%H:%M:%S") + "  " + str(msg)
-    print(line, flush=True)
-    try:
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except Exception:
-        pass
-
-
-def shot(page, label):
-    _step[0] += 1
-    try:
-        page.screenshot(path=os.path.join(OUT_DIR, "step_%02d_%s.png" % (_step[0], label)))
-    except Exception:
-        pass
-
-
-def find(page, selectors, timeout=8.0):
-    """First visible element matching any selector, searched in the page and all its iframes."""
-    end = time.time() + timeout
-    while time.time() < end:
-        for fr in page.frames:
-            for sel in selectors:
-                try:
-                    loc = fr.locator(sel)
-                    for i in range(min(loc.count(), 6)):
-                        el = loc.nth(i)
-                        if el.is_visible():
-                            return el
-                except Exception:
-                    pass
-        time.sleep(0.4)
-    return None
-
-
-def click_any(page, selectors, timeout=8.0, label=""):
-    el = find(page, selectors, timeout)
-    if el is None:
-        log("  [x] not found: " + label)
-        return False
-    try:
-        el.click(timeout=4000)
-    except Exception:
-        try:
-            el.click(force=True, timeout=3000)
-        except Exception as e:
-            log("  [x] click failed: %s (%s)" % (label, e))
-            return False
-    log("  [ok] clicked: " + label)
-    return True
-
-
-def dismiss_overlays(page):
-    for sel in ["#onetrust-accept-btn-handler", "button:has-text('I Accept')", "button:has-text('Accept All')"]:
-        try:
-            loc = page.locator(sel)
-            if loc.count() and loc.first.is_visible():
-                loc.first.click(timeout=2000)
-                log("  [ok] cookie banner closed")
-                time.sleep(0.8)
-                break
-        except Exception:
-            pass
-    try:
-        page.keyboard.press("Escape")
-    except Exception:
-        pass
-
-
-def chart_box(page):
-    best, area = None, 0
-    for fr in page.frames:
-        try:
-            cv = fr.locator("canvas")
-            for i in range(min(cv.count(), 40)):
-                el = cv.nth(i)
-                if not el.is_visible():
-                    continue
-                b = el.bounding_box()
-                if b and b["width"] * b["height"] > area:
-                    best, area = b, b["width"] * b["height"]
-        except Exception:
-            pass
-    return best
-
-
-def pick_symbol_result(page, tk):
-    rows = []
-    for fr in page.frames:
-        for sel in ["[data-role='list-item']", "[class*='itemRow']", "[class*='listItem']", "[class*='searchResult']"]:
-            try:
-                loc = fr.locator(sel)
-                for i in range(min(loc.count(), 30)):
-                    el = loc.nth(i)
-                    if el.is_visible():
-                        rows.append(el)
-            except Exception:
-                pass
-        if rows:
-            break
-    best = fallback = None
-    for el in rows:
-        try:
-            txt = el.inner_text(timeout=1500)
-        except Exception:
-            continue
-        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-        if not lines or lines[0].upper() != tk:
-            continue
-        if re.search(r"NASDAQ|NYSE|AMEX|ARCA|BATS|STOCK", txt.upper()):
-            best = el
-            break
-        if fallback is None:
-            fallback = el
-    chosen = best or fallback or (rows[0] if rows else None)
-    if chosen is not None:
-        try:
-            chosen.click(timeout=3000)
-            log("  [ok] symbol result clicked")
-            return True
-        except Exception:
-            pass
-    page.keyboard.press("Enter")
-    log("  [~] no result row found, pressed Enter")
-    return False
-
-
-def run(page, ctx):
-    log("Step 1: open " + URL)
-    page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-    time.sleep(4)
-    dismiss_overlays(page)
-    shot(page, "opened")
-
-    log("Step 2: click 'Try new chart'")
-    before = len(ctx.pages)
-    click_any(page, ["a:has-text('Try new chart')", "button:has-text('Try new chart')", "text=Try new chart"], 12, "Try new chart")
-    time.sleep(5)
-    if len(ctx.pages) > before:
-        page = ctx.pages[-1]
-        page.wait_for_load_state("domcontentloaded")
-        log("  [ok] new chart opened in a new tab")
-    dismiss_overlays(page)
-    shot(page, "new_chart")
-
-    log("Step 3: search symbol " + TICKER)
-    opened = click_any(
-        page,
-        ["#header-toolbar-symbol-search", "[data-name='header-toolbar-symbol-search']",
-         "button[aria-label*='ymbol' i]", "[class*='symbolSearch' i]"],
-        8, "symbol search box",
-    )
-    if not opened:
-        b = chart_box(page)
-        if b:
-            page.mouse.click(b["x"] + b["width"] * 0.5, b["y"] + b["height"] * 0.5)
-            log("  [~] clicked chart, will type symbol directly")
-    time.sleep(1.2)
-    page.keyboard.press("Control+A")
-    page.keyboard.type(TICKER, delay=100)
-    time.sleep(3)
-    shot(page, "symbol_typed")
-    pick_symbol_result(page, TICKER)
-    time.sleep(4)
-    shot(page, "symbol_selected")
-
-    log("Step 4: full screen")
-    ok_fs = click_any(
-        page,
-        ["#header-toolbar-fullscreen", "[data-name='full-screen']", "[aria-label*='ull screen' i]",
-         "[aria-label*='ullscreen' i]", "[title*='ull screen' i]", "[data-tooltip*='ull screen' i]"],
-        6, "full screen button",
-    )
-    if not ok_fs:
-        try:
-            page.evaluate("document.documentElement.requestFullscreen()")
-            log("  [~] requested browser fullscreen via JS")
-        except Exception:
-            pass
-    time.sleep(3)
-    shot(page, "fullscreen")
-
-    if BUY is None:
-        log("Step 5: skipped (no suggested buy price for this stock)")
-        return page
-
-    log("Step 5: draw horizontal line at %.2f" % BUY)
-    b = chart_box(page)
-    if not b:
-        log("  [x] chart canvas not found")
-        return page
-    x = b["x"] + b["width"] * 0.45
-    y = b["y"] + b["height"] * 0.5
-    page.mouse.move(x, y)
-    time.sleep(0.4)
-    page.mouse.click(x, y)
-    time.sleep(0.4)
-    page.mouse.move(x, y)
-    page.keyboard.press("Alt+h")
-    log("  [ok] pressed Alt+H (horizontal line tool shortcut)")
-    time.sleep(1.2)
-    shot(page, "line_placed")
-
-    page.mouse.dblclick(x, y)
-    time.sleep(1.5)
-    shot(page, "line_settings")
-
-    click_any(page, ["[role='tab']:has-text('Coordinates')", "button:has-text('Coordinates')", "text=Coordinates"], 5, "Coordinates tab")
-    time.sleep(0.8)
-    dlg = find(page, ["[role='dialog']", "[data-dialog-name]", "[class*='dialog' i]"], 4)
-    scope_frames = [page] if dlg is None else None
-    field = None
-    if dlg is not None:
-        inp = dlg.locator("input[type='text'], input[type='number'], input:not([type])")
-        for i in range(min(inp.count(), 10)):
-            if inp.nth(i).is_visible():
-                field = inp.nth(i)
-                break
-    if field is None:
-        field = find(page, ["input[data-property-id*='rice' i]", "input[type='text']"], 3)
-    if field is None:
-        log("  [x] price field not found - line stays where Alt+H placed it")
-        return page
-    try:
-        field.click()
-        field.press("Control+A")
-        field.type("%.2f" % BUY, delay=60)
-        log("  [ok] typed price %.2f" % BUY)
-    except Exception as e:
-        log("  [x] could not type price: %s" % e)
-        return page
-    time.sleep(0.5)
-    if not click_any(page, ["button[name='submit']", "button:has-text('Ok')", "button:has-text('OK')"], 3, "Ok button"):
-        page.keyboard.press("Enter")
-    time.sleep(1.5)
-    shot(page, "done")
-    log("DONE")
-    return page
-
-
-def main():
-    if not TICKER:
-        log("no ticker given")
-        return
-    log("==== start: %s buy=%s ====" % (TICKER, BUY))
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=False,
-            args=["--start-maximized", "--disable-blink-features=AutomationControlled", "--no-default-browser-check"],
-        )
-        ctx = browser.new_context(no_viewport=True, locale="en-US")
-        page = ctx.new_page()
-        try:
-            page = run(page, ctx)
-        except Exception:
-            log("ERROR:\n" + traceback.format_exc())
-            shot(page, "error")
-        # keep the browser open until the user closes it
-        try:
-            while browser.is_connected() and any(not p.is_closed() for p in ctx.pages):
-                time.sleep(1)
-        except Exception:
-            pass
-
-
-if __name__ == "__main__":
-    main()
-'''
-
-
-# ---- Investing.com launcher: opened (small window) when a 'Nama Syarikat' link is clicked.
-# Starts a Playwright Chromium (separate process) that: opens Investing.com -> 'Try new chart' -> searches the
-# stock -> full screen -> draws a horizontal line at the suggested buy price. Logs/screenshots: data/investing_runner/
-_inv_tk = st.query_params.get("iswd_inv")
-if _inv_tk:
-    import subprocess
-    import sys as _sys_inv
-    import streamlit.components.v1 as _cmp_inv
-
-    _inv_tk = str(_inv_tk).strip().upper()
-    _inv_buy = str(st.query_params.get("iswd_buy") or "").strip()
-    st.markdown(
-        "<style>header,[data-testid='stToolbar'],[data-testid='stSidebar'],[data-testid='stHeader'],footer"
-        "{display:none !important;} .block-container{padding:1rem !important;max-width:100% !important;}</style>",
-        unsafe_allow_html=True,
-    )
-    st.markdown(f"### 🚀 Membuka Investing.com — {_inv_tk}")
-    _inv_key = f"_inv_launched_{_inv_tk}_{_inv_buy}"
-    _inv_ok = bool(st.session_state.get(_inv_key))
-    if not _inv_ok:
-        try:
-            os.makedirs("data", exist_ok=True)
-            _runner_path = os.path.join("data", "investing_chart_runner.py")
-            with open(_runner_path, "w", encoding="utf-8") as _f_run:
-                _f_run.write(_INVESTING_RUNNER_SRC)
-            subprocess.Popen(
-                [_sys_inv.executable, _runner_path, _inv_tk, _inv_buy],
-                cwd=os.getcwd(),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            st.session_state[_inv_key] = True
-            _inv_ok = True
-        except Exception as _e_inv:
-            st.error(f"Gagal memulakan Playwright: {_e_inv}")
-            st.markdown(
-                f"[Buka chart dalam app (tanpa Investing.com)](?iswd_chart={quote_plus(_inv_tk)}"
-                + (f"&iswd_buy={quote_plus(_inv_buy)}" if _inv_buy else "")
-                + ")"
-            )
-    if _inv_ok:
-        st.success(
-            "Chromium dibuka: Try new chart → cari saham → full screen → lukis garisan harga beli. "
-            "Tetingkap kecil ini akan tutup sendiri."
-        )
-        _cmp_inv.html(
-            "<script>setTimeout(function(){try{window.top.close();}catch(e){}},4500);</script>",
-            height=0,
-        )
-    st.stop()
-
-
 _popup_tk = st.query_params.get("iswd_chart")
 if _popup_tk:
     import streamlit.components.v1 as _cmp_popup
+    from plotly.subplots import make_subplots
 
     _popup_tk = str(_popup_tk).strip().upper()
     _popup_nm = str(st.query_params.get("iswd_nm") or _popup_tk)
@@ -3279,97 +2936,149 @@ if _popup_tk:
     _popup_data = _fetch_popup_ohlc(_popup_tk)
 
     st.markdown(
-        "<style>header,[data-testid='stToolbar'],[data-testid='stSidebar'],[data-testid='stHeader'],footer"
-        "{display:none !important;} .block-container{padding:0 !important;max-width:100% !important;}"
-        "iframe{border:0;}</style>",
+        "<style>"
+        "header,[data-testid='stToolbar'],[data-testid='stSidebar'],[data-testid='stHeader'],footer"
+        "{display:none !important;}"
+        ".block-container{padding:0.5rem 0.9rem 0 0.9rem !important;max-width:100% !important;}"
+        ".stApp,[data-testid='stAppViewContainer']{background:#0f172a !important;}"
+        ".stApp p,.stApp span,.stApp strong{color:#e2e8f0;}"
+        "[data-testid='stPlotlyChart'],[data-testid='stPlotlyChart'] > div,"
+        "[data-testid='stPlotlyChart'] .js-plotly-plot,[data-testid='stPlotlyChart'] .plot-container,"
+        "[data-testid='stPlotlyChart'] .svg-container{height:calc(100vh - 92px) !important;}"
+        "</style>",
         unsafe_allow_html=True,
     )
     if not _popup_data:
         st.error(f"Tiada data harga untuk {_popup_tk}.")
         st.stop()
 
-    _popup_html = """
-<style>
-  html,body{margin:0;padding:0;background:#0f172a;color:#e2e8f0;font-family:Arial,sans-serif;}
-  #bar{height:44px;display:flex;align-items:center;gap:12px;padding:0 12px;background:#1e293b;box-sizing:border-box;}
-  #bar b{font-size:15px;} #bar span{font-size:12px;color:#94a3b8;}
-  #bar button{padding:5px 12px;border-radius:6px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;cursor:pointer;font:600 12px Arial;}
-  #c{width:100%;height:calc(100vh - 44px);}
-</style>
-<div id="bar"><b>__TITLE__</b><span id="info"></span>
-  <button id="fs">&#128421; Fullscreen</button></div>
-<div id="c"></div>
+    _pdf = pd.DataFrame(_popup_data)
+    _pdf["time"] = pd.to_datetime(_pdf["time"])
+    _last_p = _pdf.iloc[-1]
+    _has_buy = bool(_lv.get("buy"))
+
+    _hdr_l, _hdr_r = st.columns([5, 1])
+    with _hdr_l:
+        st.markdown(
+            f"**{_popup_tk} — {_popup_nm}** &nbsp;|&nbsp; Last close: **{_last_p['close']:,.2f}** "
+            f"({_last_p['time'].strftime('%Y-%m-%d')}) &nbsp;|&nbsp; "
+            + (f"Suggested Buy: **USD {_lv['buy']:,.2f}**" if _has_buy else "⚠️ **Tiada cadangan harga beli**")
+        )
+    with _hdr_r:
+        _cmp_popup.html(
+            """
+<button id="fs" style="padding:6px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;">🖥️ Fullscreen</button>
+<span id="hint" style="color:#94a3b8;font:11px Arial;margin-left:6px;"></span>
 <script>
 (function () {
-  var DATA = __DATA__, LV = __LV__;
-  function sizeFrame() {
-    try { var fe = window.frameElement; if (fe) { fe.style.height = (window.parent.innerHeight - 4) + "px"; } } catch (e) {}
-  }
-  sizeFrame();
-  try { window.parent.addEventListener("resize", sizeFrame); } catch (e) {}
-
-  document.getElementById("fs").onclick = function () {
-    try {
-      var d = window.parent.document;
-      if (d.fullscreenElement) { d.exitFullscreen(); } else { d.documentElement.requestFullscreen(); }
-    } catch (e) { try { document.documentElement.requestFullscreen(); } catch (e2) {} }
-  };
-
-  function draw() {
-    var el = document.getElementById("c");
-    var chart = LightweightCharts.createChart(el, {
-      autoSize: true,
-      layout: { background: { color: "#0f172a" }, textColor: "#cbd5e1" },
-      grid: { vertLines: { color: "#1e293b" }, horzLines: { color: "#1e293b" } },
-      rightPriceScale: { borderColor: "#334155" },
-      timeScale: { borderColor: "#334155" },
-      crosshair: { mode: 0 }
-    });
-    var candles = chart.addCandlestickSeries({
-      upColor: "#22c55e", downColor: "#ef4444", borderVisible: false,
-      wickUpColor: "#22c55e", wickDownColor: "#ef4444"
-    });
-    candles.setData(DATA.map(function (r) { return { time: r.time, open: r.open, high: r.high, low: r.low, close: r.close }; }));
-    var vol = chart.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "vol" });
-    chart.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
-    vol.setData(DATA.map(function (r) {
-      return { time: r.time, value: r.volume, color: r.close >= r.open ? "rgba(34,197,94,0.45)" : "rgba(239,68,68,0.45)" };
-    }));
-
-    if (LV.buy) { candles.createPriceLine({ price: LV.buy, color: "#facc15", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "Suggested Buy " + LV.buy.toFixed(2) }); }
-    if (LV.lo)  { candles.createPriceLine({ price: LV.lo,  color: "#22c55e", lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: "Zon Low" }); }
-    if (LV.hi)  { candles.createPriceLine({ price: LV.hi,  color: "#22c55e", lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: "Zon High" }); }
-    if (LV.sl)  { candles.createPriceLine({ price: LV.sl,  color: "#ef4444", lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: "SL " + LV.sl.toFixed(2) }); }
-    chart.timeScale().fitContent();
-
-    var last = DATA[DATA.length - 1];
-    document.getElementById("info").textContent =
-      "Last close: " + last.close.toFixed(2) + " (" + last.time + ")" +
-      (LV.buy ? "   |   Suggested Buy: " + LV.buy.toFixed(2) : "   |   Tiada cadangan harga beli");
-  }
-
-  function load(urls, i) {
-    if (window.LightweightCharts) { draw(); return; }
-    if (i >= urls.length) { document.getElementById("c").innerHTML = "<p style='padding:20px'>Gagal memuatkan library chart.</p>"; return; }
-    var sc = document.createElement("script");
-    sc.src = urls[i];
-    sc.onload = draw;
-    sc.onerror = function () { load(urls, i + 1); };
-    document.head.appendChild(sc);
-  }
-  load([
-    "https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js",
-    "https://cdn.jsdelivr.net/npm/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"
-  ], 0);
+  function poke() { try { window.parent.dispatchEvent(new Event("resize")); } catch (e) {} }
+  [300, 900, 1800, 3500].forEach(function (ms) { setTimeout(poke, ms); });
+  try { window.parent.document.addEventListener("fullscreenchange", function () { setTimeout(poke, 150); setTimeout(poke, 700); }); } catch (e) {}
+  try { window.parent.addEventListener("resize", function () { setTimeout(poke, 400); }); } catch (e) {}
 })();
+document.getElementById("fs").onclick = function () {
+  var docs = [];
+  try { docs.push(window.parent.document); } catch (e) {}
+  try { docs.push(window.top.document); } catch (e) {}
+  docs.push(document);
+  for (var k = 0; k < docs.length; k++) {
+    if (docs[k].fullscreenElement) { try { docs[k].exitFullscreen(); } catch (e) {} return; }
+  }
+  (function tryNext(i) {
+    if (i >= docs.length) { document.getElementById("hint").textContent = "Tekan F11"; return; }
+    try {
+      var p = docs[i].documentElement.requestFullscreen();
+      if (p && p.catch) { p.catch(function () { tryNext(i + 1); }); }
+    } catch (e) { tryNext(i + 1); }
+  })(0);
+};
 </script>
-"""
-    _popup_html = (
-        _popup_html.replace("__TITLE__", f"{_popup_tk} — {_popup_nm}".replace("<", "").replace(">", ""))
-        .replace("__DATA__", json.dumps(_popup_data))
-        .replace("__LV__", json.dumps({k: v for k, v in _lv.items() if v}))
+""",
+            height=42,
+        )
+
+    # ---- candlestick + volume
+    _fig_p = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.80, 0.20], vertical_spacing=0.02)
+    _fig_p.add_trace(
+        go.Candlestick(
+            x=_pdf["time"], open=_pdf["open"], high=_pdf["high"], low=_pdf["low"], close=_pdf["close"],
+            name=_popup_tk, showlegend=False,
+            increasing=dict(line=dict(color="#22c55e"), fillcolor="#22c55e"),
+            decreasing=dict(line=dict(color="#ef4444"), fillcolor="#ef4444"),
+        ),
+        row=1, col=1,
     )
-    _cmp_popup.html(_popup_html, height=900)
+    _fig_p.add_trace(
+        go.Bar(
+            x=_pdf["time"], y=_pdf["volume"], name="Volume", showlegend=False,
+            marker_color=["rgba(34,197,94,0.55)" if c >= o else "rgba(239,68,68,0.55)" for o, c in zip(_pdf["open"], _pdf["close"])],
+        ),
+        row=2, col=1,
+    )
+
+    # ---- horizontal lines from 'Cadangan Harga Beli (Suggested Buy)'
+    _line_prices: list[float] = []
+    if _lv.get("buy"):
+        _line_prices.append(_lv["buy"])
+        _fig_p.add_hline(
+            y=_lv["buy"], row=1, col=1,
+            line=dict(color="#facc15", width=2.4, dash="dash"),
+            annotation_text=f"Suggested Buy {_lv['buy']:,.2f}", annotation_position="top left",
+            annotation_font=dict(color="#facc15", size=13),
+        )
+    if _lv.get("lo"):
+        _line_prices.append(_lv["lo"])
+        _fig_p.add_hline(
+            y=_lv["lo"], row=1, col=1,
+            line=dict(color="#22c55e", width=1.5, dash="dot"),
+            annotation_text=f"Zon Low {_lv['lo']:,.2f}", annotation_position="bottom left",
+            annotation_font=dict(color="#22c55e", size=11),
+        )
+    if _lv.get("hi"):
+        _line_prices.append(_lv["hi"])
+        _fig_p.add_hline(
+            y=_lv["hi"], row=1, col=1,
+            line=dict(color="#22c55e", width=1.5, dash="dot"),
+            annotation_text=f"Zon High {_lv['hi']:,.2f}", annotation_position="top left",
+            annotation_font=dict(color="#22c55e", size=11),
+        )
+    if _lv.get("sl"):
+        _line_prices.append(_lv["sl"])
+        _fig_p.add_hline(
+            y=_lv["sl"], row=1, col=1,
+            line=dict(color="#ef4444", width=1.6, dash="dot"),
+            annotation_text=f"SL {_lv['sl']:,.2f}", annotation_position="bottom left",
+            annotation_font=dict(color="#ef4444", size=11),
+        )
+
+    # keep every line inside the visible price range
+    _y_lo = min([float(_pdf["low"].min())] + _line_prices)
+    _y_hi = max([float(_pdf["high"].max())] + _line_prices)
+    _pad = (_y_hi - _y_lo) * 0.04
+    _fig_p.update_yaxes(range=[_y_lo - _pad, _y_hi + _pad], side="right", tickformat=",.2f", row=1, col=1)
+    _fig_p.update_yaxes(side="right", row=2, col=1)
+    _fig_p.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])], tickfont=dict(color="#cbd5e1", size=12))
+    _fig_p.update_yaxes(tickfont=dict(color="#cbd5e1", size=12), gridcolor="rgba(148,163,184,0.15)")
+    _fig_p.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0f172a", plot_bgcolor="#0f172a",
+        margin=dict(t=10, b=20, l=10, r=10),
+        xaxis_rangeslider_visible=False,
+        xaxis2_rangeslider_visible=False,
+        hovermode="x unified",
+        dragmode="pan",
+        autosize=True,
+    )
+    try:
+        _h_px = max(420, min(2200, int(float(st.query_params.get("iswd_h") or 820))))
+    except Exception:
+        _h_px = 820
+    _fig_p.update_layout(height=_h_px)
+    _popup_cfg = {"scrollZoom": True, "displaylogo": False, "responsive": True}
+    try:
+        st.plotly_chart(_fig_p, use_container_width=True, config=_popup_cfg)
+    except TypeError:
+        st.plotly_chart(_fig_p, width="stretch", config=_popup_cfg)
     st.stop()
 
 
@@ -3922,7 +3631,10 @@ with tab_watchlist:
                 _qs = f"?iswd_tk={quote_plus(_tk_c)}&iswd_nm={quote_plus(_lbl)}"
                 _mm = _SUGGESTED_BUY_RE.search(str(_sb_v or ""))
                 if _mm:
-                    _qs += f"&iswd_buy={_mm.group(1).replace(',', '')}"
+                    _qs += (
+                        f"&iswd_buy={_mm.group(1).replace(',', '')}&iswd_lo={_mm.group(3).replace(',', '')}"
+                        f"&iswd_hi={_mm.group(4).replace(',', '')}&iswd_sl={_mm.group(5).replace(',', '')}"
+                    )
                 _chart_links.append(f"{INVESTING_CHART_URL}{_qs}#{quote_plus(_lbl)}")
             wl_view["Nama Syarikat"] = _chart_links
 
@@ -4051,13 +3763,14 @@ with tab_watchlist:
           var tkr = u.searchParams.get("iswd_tk");
           if (tkr) {
             var q = new URLSearchParams();
-            q.set("iswd_inv", tkr);
+            q.set("iswd_chart", tkr);
             ["nm", "buy", "lo", "hi", "sl"].forEach(function (k) {
               var v = u.searchParams.get("iswd_" + k);
               if (v) { q.set("iswd_" + k, v); }
             });
+            q.set("iswd_h", String(Math.max(500, Math.floor(((P.screen && P.screen.availHeight) || 1000) - 150))));
+            // open the app's own chart page (same app, new window at full screen size)
             target = P.location.href.split("#")[0].split("?")[0] + "?" + q.toString();
-            return orig(target, "iswd_launch", "popup=yes,width=460,height=240,left=40,top=40");
           }
         } catch (e) {}
         return P.__iswdOpenFull(target);
