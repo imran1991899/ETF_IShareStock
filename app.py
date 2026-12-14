@@ -2925,6 +2925,350 @@ def _qp_float(name: str) -> float | None:
         return None
 
 
+_INVESTING_RUNNER_SRC = r'''import os
+import re
+import sys
+import time
+import traceback
+
+from playwright.sync_api import sync_playwright
+
+TICKER = (sys.argv[1] if len(sys.argv) > 1 else "").strip().upper()
+try:
+    BUY = float(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+except ValueError:
+    BUY = None
+
+URL = "https://www.investing.com/charts/live-charts"
+OUT_DIR = os.path.join("data", "investing_runner")
+os.makedirs(OUT_DIR, exist_ok=True)
+LOG = os.path.join(OUT_DIR, "runner.log")
+_step = [0]
+
+
+def log(msg):
+    line = time.strftime("%H:%M:%S") + "  " + str(msg)
+    print(line, flush=True)
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def shot(page, label):
+    _step[0] += 1
+    try:
+        page.screenshot(path=os.path.join(OUT_DIR, "step_%02d_%s.png" % (_step[0], label)))
+    except Exception:
+        pass
+
+
+def find(page, selectors, timeout=8.0):
+    """First visible element matching any selector, searched in the page and all its iframes."""
+    end = time.time() + timeout
+    while time.time() < end:
+        for fr in page.frames:
+            for sel in selectors:
+                try:
+                    loc = fr.locator(sel)
+                    for i in range(min(loc.count(), 6)):
+                        el = loc.nth(i)
+                        if el.is_visible():
+                            return el
+                except Exception:
+                    pass
+        time.sleep(0.4)
+    return None
+
+
+def click_any(page, selectors, timeout=8.0, label=""):
+    el = find(page, selectors, timeout)
+    if el is None:
+        log("  [x] not found: " + label)
+        return False
+    try:
+        el.click(timeout=4000)
+    except Exception:
+        try:
+            el.click(force=True, timeout=3000)
+        except Exception as e:
+            log("  [x] click failed: %s (%s)" % (label, e))
+            return False
+    log("  [ok] clicked: " + label)
+    return True
+
+
+def dismiss_overlays(page):
+    for sel in ["#onetrust-accept-btn-handler", "button:has-text('I Accept')", "button:has-text('Accept All')"]:
+        try:
+            loc = page.locator(sel)
+            if loc.count() and loc.first.is_visible():
+                loc.first.click(timeout=2000)
+                log("  [ok] cookie banner closed")
+                time.sleep(0.8)
+                break
+        except Exception:
+            pass
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+
+
+def chart_box(page):
+    best, area = None, 0
+    for fr in page.frames:
+        try:
+            cv = fr.locator("canvas")
+            for i in range(min(cv.count(), 40)):
+                el = cv.nth(i)
+                if not el.is_visible():
+                    continue
+                b = el.bounding_box()
+                if b and b["width"] * b["height"] > area:
+                    best, area = b, b["width"] * b["height"]
+        except Exception:
+            pass
+    return best
+
+
+def pick_symbol_result(page, tk):
+    rows = []
+    for fr in page.frames:
+        for sel in ["[data-role='list-item']", "[class*='itemRow']", "[class*='listItem']", "[class*='searchResult']"]:
+            try:
+                loc = fr.locator(sel)
+                for i in range(min(loc.count(), 30)):
+                    el = loc.nth(i)
+                    if el.is_visible():
+                        rows.append(el)
+            except Exception:
+                pass
+        if rows:
+            break
+    best = fallback = None
+    for el in rows:
+        try:
+            txt = el.inner_text(timeout=1500)
+        except Exception:
+            continue
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if not lines or lines[0].upper() != tk:
+            continue
+        if re.search(r"NASDAQ|NYSE|AMEX|ARCA|BATS|STOCK", txt.upper()):
+            best = el
+            break
+        if fallback is None:
+            fallback = el
+    chosen = best or fallback or (rows[0] if rows else None)
+    if chosen is not None:
+        try:
+            chosen.click(timeout=3000)
+            log("  [ok] symbol result clicked")
+            return True
+        except Exception:
+            pass
+    page.keyboard.press("Enter")
+    log("  [~] no result row found, pressed Enter")
+    return False
+
+
+def run(page, ctx):
+    log("Step 1: open " + URL)
+    page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+    time.sleep(4)
+    dismiss_overlays(page)
+    shot(page, "opened")
+
+    log("Step 2: click 'Try new chart'")
+    before = len(ctx.pages)
+    click_any(page, ["a:has-text('Try new chart')", "button:has-text('Try new chart')", "text=Try new chart"], 12, "Try new chart")
+    time.sleep(5)
+    if len(ctx.pages) > before:
+        page = ctx.pages[-1]
+        page.wait_for_load_state("domcontentloaded")
+        log("  [ok] new chart opened in a new tab")
+    dismiss_overlays(page)
+    shot(page, "new_chart")
+
+    log("Step 3: search symbol " + TICKER)
+    opened = click_any(
+        page,
+        ["#header-toolbar-symbol-search", "[data-name='header-toolbar-symbol-search']",
+         "button[aria-label*='ymbol' i]", "[class*='symbolSearch' i]"],
+        8, "symbol search box",
+    )
+    if not opened:
+        b = chart_box(page)
+        if b:
+            page.mouse.click(b["x"] + b["width"] * 0.5, b["y"] + b["height"] * 0.5)
+            log("  [~] clicked chart, will type symbol directly")
+    time.sleep(1.2)
+    page.keyboard.press("Control+A")
+    page.keyboard.type(TICKER, delay=100)
+    time.sleep(3)
+    shot(page, "symbol_typed")
+    pick_symbol_result(page, TICKER)
+    time.sleep(4)
+    shot(page, "symbol_selected")
+
+    log("Step 4: full screen")
+    ok_fs = click_any(
+        page,
+        ["#header-toolbar-fullscreen", "[data-name='full-screen']", "[aria-label*='ull screen' i]",
+         "[aria-label*='ullscreen' i]", "[title*='ull screen' i]", "[data-tooltip*='ull screen' i]"],
+        6, "full screen button",
+    )
+    if not ok_fs:
+        try:
+            page.evaluate("document.documentElement.requestFullscreen()")
+            log("  [~] requested browser fullscreen via JS")
+        except Exception:
+            pass
+    time.sleep(3)
+    shot(page, "fullscreen")
+
+    if BUY is None:
+        log("Step 5: skipped (no suggested buy price for this stock)")
+        return page
+
+    log("Step 5: draw horizontal line at %.2f" % BUY)
+    b = chart_box(page)
+    if not b:
+        log("  [x] chart canvas not found")
+        return page
+    x = b["x"] + b["width"] * 0.45
+    y = b["y"] + b["height"] * 0.5
+    page.mouse.move(x, y)
+    time.sleep(0.4)
+    page.mouse.click(x, y)
+    time.sleep(0.4)
+    page.mouse.move(x, y)
+    page.keyboard.press("Alt+h")
+    log("  [ok] pressed Alt+H (horizontal line tool shortcut)")
+    time.sleep(1.2)
+    shot(page, "line_placed")
+
+    page.mouse.dblclick(x, y)
+    time.sleep(1.5)
+    shot(page, "line_settings")
+
+    click_any(page, ["[role='tab']:has-text('Coordinates')", "button:has-text('Coordinates')", "text=Coordinates"], 5, "Coordinates tab")
+    time.sleep(0.8)
+    dlg = find(page, ["[role='dialog']", "[data-dialog-name]", "[class*='dialog' i]"], 4)
+    scope_frames = [page] if dlg is None else None
+    field = None
+    if dlg is not None:
+        inp = dlg.locator("input[type='text'], input[type='number'], input:not([type])")
+        for i in range(min(inp.count(), 10)):
+            if inp.nth(i).is_visible():
+                field = inp.nth(i)
+                break
+    if field is None:
+        field = find(page, ["input[data-property-id*='rice' i]", "input[type='text']"], 3)
+    if field is None:
+        log("  [x] price field not found - line stays where Alt+H placed it")
+        return page
+    try:
+        field.click()
+        field.press("Control+A")
+        field.type("%.2f" % BUY, delay=60)
+        log("  [ok] typed price %.2f" % BUY)
+    except Exception as e:
+        log("  [x] could not type price: %s" % e)
+        return page
+    time.sleep(0.5)
+    if not click_any(page, ["button[name='submit']", "button:has-text('Ok')", "button:has-text('OK')"], 3, "Ok button"):
+        page.keyboard.press("Enter")
+    time.sleep(1.5)
+    shot(page, "done")
+    log("DONE")
+    return page
+
+
+def main():
+    if not TICKER:
+        log("no ticker given")
+        return
+    log("==== start: %s buy=%s ====" % (TICKER, BUY))
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            headless=False,
+            args=["--start-maximized", "--disable-blink-features=AutomationControlled", "--no-default-browser-check"],
+        )
+        ctx = browser.new_context(no_viewport=True, locale="en-US")
+        page = ctx.new_page()
+        try:
+            page = run(page, ctx)
+        except Exception:
+            log("ERROR:\n" + traceback.format_exc())
+            shot(page, "error")
+        # keep the browser open until the user closes it
+        try:
+            while browser.is_connected() and any(not p.is_closed() for p in ctx.pages):
+                time.sleep(1)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+# ---- Investing.com launcher: opened (small window) when a 'Nama Syarikat' link is clicked.
+# Starts a Playwright Chromium (separate process) that: opens Investing.com -> 'Try new chart' -> searches the
+# stock -> full screen -> draws a horizontal line at the suggested buy price. Logs/screenshots: data/investing_runner/
+_inv_tk = st.query_params.get("iswd_inv")
+if _inv_tk:
+    import subprocess
+    import sys as _sys_inv
+    import streamlit.components.v1 as _cmp_inv
+
+    _inv_tk = str(_inv_tk).strip().upper()
+    _inv_buy = str(st.query_params.get("iswd_buy") or "").strip()
+    st.markdown(
+        "<style>header,[data-testid='stToolbar'],[data-testid='stSidebar'],[data-testid='stHeader'],footer"
+        "{display:none !important;} .block-container{padding:1rem !important;max-width:100% !important;}</style>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(f"### 🚀 Membuka Investing.com — {_inv_tk}")
+    _inv_key = f"_inv_launched_{_inv_tk}_{_inv_buy}"
+    _inv_ok = bool(st.session_state.get(_inv_key))
+    if not _inv_ok:
+        try:
+            os.makedirs("data", exist_ok=True)
+            _runner_path = os.path.join("data", "investing_chart_runner.py")
+            with open(_runner_path, "w", encoding="utf-8") as _f_run:
+                _f_run.write(_INVESTING_RUNNER_SRC)
+            subprocess.Popen(
+                [_sys_inv.executable, _runner_path, _inv_tk, _inv_buy],
+                cwd=os.getcwd(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            st.session_state[_inv_key] = True
+            _inv_ok = True
+        except Exception as _e_inv:
+            st.error(f"Gagal memulakan Playwright: {_e_inv}")
+            st.markdown(
+                f"[Buka chart dalam app (tanpa Investing.com)](?iswd_chart={quote_plus(_inv_tk)}"
+                + (f"&iswd_buy={quote_plus(_inv_buy)}" if _inv_buy else "")
+                + ")"
+            )
+    if _inv_ok:
+        st.success(
+            "Chromium dibuka: Try new chart → cari saham → full screen → lukis garisan harga beli. "
+            "Tetingkap kecil ini akan tutup sendiri."
+        )
+        _cmp_inv.html(
+            "<script>setTimeout(function(){try{window.top.close();}catch(e){}},4500);</script>",
+            height=0,
+        )
+    st.stop()
+
+
 _popup_tk = st.query_params.get("iswd_chart")
 if _popup_tk:
     import streamlit.components.v1 as _cmp_popup
@@ -3566,6 +3910,22 @@ with tab_watchlist:
                 + ("." if st_autorefresh is not None else " (auto-refresh perlu `streamlit-autorefresh`; tanpanya data dikemas kini pada setiap interaksi / refresh halaman).")
             )
 
+        if "Nama Syarikat" in wl_view.columns and "Ticker" in wl_view.columns:
+            from urllib.parse import unquote_plus as _unq_plus
+
+            _sb_src = wl_view[SUGGESTED_BUY_COL] if SUGGESTED_BUY_COL in wl_view.columns else [""] * len(wl_view)
+            _chart_links: list[str] = []
+            for _nm_v, _tk_v, _sb_v in zip(wl_view["Nama Syarikat"], wl_view["Ticker"], _sb_src):
+                _tk_c = str(_tk_v or "").strip().upper()
+                _nm_s = str(_nm_v or "")
+                _lbl = _unq_plus(_nm_s.split("#", 1)[1]) if "#" in _nm_s else _tk_c
+                _qs = f"?iswd_tk={quote_plus(_tk_c)}&iswd_nm={quote_plus(_lbl)}"
+                _mm = _SUGGESTED_BUY_RE.search(str(_sb_v or ""))
+                if _mm:
+                    _qs += f"&iswd_buy={_mm.group(1).replace(',', '')}"
+                _chart_links.append(f"{INVESTING_CHART_URL}{_qs}#{quote_plus(_lbl)}")
+            wl_view["Nama Syarikat"] = _chart_links
+
         wl_col_config = _build_number_column_config(wl_view)
         if "Nama Syarikat" in wl_view.columns:
             wl_col_config["Nama Syarikat"] = st.column_config.LinkColumn(
@@ -3691,12 +4051,13 @@ with tab_watchlist:
           var tkr = u.searchParams.get("iswd_tk");
           if (tkr) {
             var q = new URLSearchParams();
-            q.set("iswd_chart", tkr);
+            q.set("iswd_inv", tkr);
             ["nm", "buy", "lo", "hi", "sl"].forEach(function (k) {
               var v = u.searchParams.get("iswd_" + k);
               if (v) { q.set("iswd_" + k, v); }
             });
             target = P.location.href.split("#")[0].split("?")[0] + "?" + q.toString();
+            return orig(target, "iswd_launch", "popup=yes,width=460,height=240,left=40,top=40");
           }
         } catch (e) {}
         return P.__iswdOpenFull(target);
