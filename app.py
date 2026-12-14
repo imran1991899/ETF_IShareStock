@@ -3819,10 +3819,10 @@ def _popup_crosshair_script(intraday: bool) -> str:
 
 
 def _popup_add_my_trades(fig: go.Figure, pdf: pd.DataFrame, trades: list[dict], intraday: bool,
-                         price_off: float) -> None:
+                         price_off: float, pl_box: dict | None = None) -> bool:
     """My own BUY / SELL transactions of this stock: marker + remark (amount, price, total shares after)."""
     if not trades or pdf is None or pdf.empty:
-        return
+        return False
     times = pdf["time"].reset_index(drop=True)
     n_t = len(times)
     med = times.diff().dropna().median() if n_t > 2 else pd.Timedelta(days=1)
@@ -3842,7 +3842,7 @@ def _popup_add_my_trades(fig: go.Figure, pdf: pd.DataFrame, trades: list[dict], 
                 continue
         mapped.append((t_m, idx))
     if not mapped:
-        return
+        return False
     for side_m, symb, colr, lbl in (("BUY", "triangle-up", "#e879f9", "My BUY"), ("SELL", "triangle-down", "#fb7185", "My SELL")):
         pts = [(t_m, i_m) for t_m, i_m in mapped if t_m["side"] == side_m]
         if not pts:
@@ -3862,16 +3862,32 @@ def _popup_add_my_trades(fig: go.Figure, pdf: pd.DataFrame, trades: list[dict], 
                        marker=dict(symbol=symb, size=14, color=colr, line=dict(color="#ffffff", width=1.2))),
             row=1, col=1,
         )
+    last_buy = None
     for t_m, i_m in mapped[-10:]:
         row_c = pdf.iloc[i_m]
         is_buy = t_m["side"] == "BUY"
         colr = "#e879f9" if is_buy else "#fb7185"
         fig.add_annotation(
             x=times.iloc[i_m], y=float(row_c["low"]) - price_off if is_buy else float(row_c["high"]) + price_off,
-            xref="x", yref="y", ax=0, ay=44 if is_buy else -44, showarrow=True, arrowhead=2, arrowcolor=colr,
+            xref="x", yref="y", ax=0, ay=44 if is_buy else -44, showarrow=True, arrowhead=2,
+            arrowcolor="#f5d0fe" if is_buy else colr, arrowwidth=1.8 if is_buy else 1,
             text=f"<b>{t_m['side']}</b> {t_m['shares']:,.4g} @ {t_m['price']:,.2f}<br>Total {t_m['total_after']:,.4g} sh",
             font=dict(color="#ffffff", size=11), bgcolor=colr, bordercolor=colr, borderpad=3, opacity=0.95,
         )
+        if is_buy:
+            last_buy = (i_m, float(row_c["low"]) - price_off)
+
+    # profit / loss box (red = loss, green = gain) right below the latest purple BUY box
+    if pl_box and last_buy is not None:
+        i_b, y_b = last_buy
+        fig.add_annotation(
+            x=times.iloc[i_b], y=y_b, xref="x", yref="y", showarrow=False, xanchor="center", yanchor="top",
+            yshift=-66, text=pl_box["text"], align="center",
+            font=dict(color="#ffffff", size=12), bgcolor=pl_box["color"], bordercolor=pl_box["color"],
+            borderpad=3, opacity=0.95,
+        )
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------------------------
@@ -4269,6 +4285,7 @@ document.getElementById("fs").onclick = function () {
         _popup_hline(_lp_px, "#cbd5e1", 1.1, "dash", f"Last price - {_lp_px:,.2f}", 12, True)
 
     # ---- my position: average buy price, current price and the % change between them
+    _my_pl_box = None
     if _my_pos and _my_pos.get("avg"):
         _my_avg = float(_my_pos["avg"])
         _my_now = float(_last_p["close"])
@@ -4282,11 +4299,10 @@ document.getElementById("fs").onclick = function () {
                      f"Now {_my_now:,.2f} · {_my_pct:+.2f}% ({'+' if _my_amt >= 0 else '-'}${abs(_my_amt):,.0f})", 12, _my_up)
         _fig_p.add_shape(type="line", x0=_pdf["time"].iloc[-1], x1=_pdf["time"].iloc[-1], y0=_my_avg, y1=_my_now,
                          xref="x", yref="y", line=dict(color=_my_col, width=4))
-        _fig_p.add_annotation(
-            x=_pdf["time"].iloc[-1], y=(_my_avg + _my_now) / 2.0, xref="x", yref="y", xanchor="right", xshift=-8,
-            showarrow=False, text=f"<b>{_my_pct:+.2f}%</b>", font=dict(color="#ffffff", size=13),
-            bgcolor=_my_col, borderpad=3,
-        )
+        _my_pl_box = {
+            "text": f"<b>{_my_pct:+.2f}%</b><br>{'+' if _my_amt >= 0 else '-'}${abs(_my_amt):,.0f}",
+            "color": _my_col,
+        }
 
     # keep every line inside the visible price range
     # (all history since 2019 is loaded; the first view shows only the chosen window)
@@ -4520,7 +4536,17 @@ document.getElementById("fs").onclick = function () {
     )
 
     if _my_trades:
-        _popup_add_my_trades(_fig_p, _pdf, _my_trades, bool(_tf_cfg["intraday"]), price_off=(_y_hi - _y_lo) * 0.045)
+        _pl_placed = _popup_add_my_trades(
+            _fig_p, _pdf, _my_trades, bool(_tf_cfg["intraday"]), price_off=(_y_hi - _y_lo) * 0.045,
+            pl_box=_my_pl_box,
+        )
+        if not _pl_placed and _my_pl_box:
+            # the BUY box is outside the chart range -> keep the % box next to the latest candle
+            _fig_p.add_annotation(
+                x=_pdf["time"].iloc[-1], y=(_my_avg + _my_now) / 2.0, xref="x", yref="y", xanchor="right", xshift=-8,
+                showarrow=False, text=_my_pl_box["text"], font=dict(color="#ffffff", size=13),
+                bgcolor=_my_pl_box["color"], borderpad=3,
+            )
 
     # ---- x axis: skip closed days/hours, keep empty room on the right for the remarks
     if _tf_cfg["interval"] in ("1wk", "1mo"):
