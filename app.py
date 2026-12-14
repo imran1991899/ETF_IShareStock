@@ -2856,6 +2856,270 @@ def _save_watchlist_checked(tickers: set[str]) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
+# My Holdings (positions you bought): saved in a small file so the chart window can read it too
+# ---------------------------------------------------------------------------------------------
+HOLDINGS_FILE = os.path.join("data", "holdings.json")
+
+
+def _load_holdings() -> list[dict]:
+    """[{date, symbol, side BUY/SELL, shares, price, name}, ...] (one row per transaction)."""
+    out: list[dict] = []
+    try:
+        if os.path.exists(HOLDINGS_FILE):
+            with open(HOLDINGS_FILE, "r", encoding="utf-8") as f_h:
+                raw_h = json.load(f_h)
+            for r_h in raw_h if isinstance(raw_h, list) else []:
+                try:
+                    sym_h = str(r_h.get("symbol", "")).strip().upper()
+                    sh_h = float(r_h.get("shares"))
+                    px_h = float(r_h.get("price"))
+                    side_h = "SELL" if str(r_h.get("side", "BUY")).strip().upper() == "SELL" else "BUY"
+                    if not sym_h or sh_h <= 0 or px_h <= 0:
+                        continue
+                    out.append({
+                        "date": str(r_h.get("date") or "")[:10], "symbol": sym_h, "side": side_h,
+                        "shares": sh_h, "price": px_h, "name": str(r_h.get("name") or "").strip(),
+                    })
+                except Exception:
+                    continue
+    except Exception:
+        return []
+    return out
+
+
+def _save_holdings(txs: list[dict]) -> bool:
+    try:
+        os.makedirs(os.path.dirname(HOLDINGS_FILE), exist_ok=True)
+        with open(HOLDINGS_FILE, "w", encoding="utf-8") as f_h:
+            json.dump(txs, f_h, ensure_ascii=False, indent=1)
+        return True
+    except Exception:
+        return False
+
+
+def _hold_replay(txs: list[dict]) -> tuple[dict, list[dict]]:
+    """Average-cost method. Returns ({symbol: {shares, avg, cost, realized, name}}, transactions + running total)."""
+    pos: dict = {}
+    ann: list[dict] = []
+    order = sorted(range(len(txs)), key=lambda i_t: (txs[i_t].get("date") or "9999-99-99", i_t))
+    for i_t in order:
+        t_h = txs[i_t]
+        p_h = pos.setdefault(t_h["symbol"], {"shares": 0.0, "cost": 0.0, "realized": 0.0, "name": ""})
+        if t_h.get("name"):
+            p_h["name"] = t_h["name"]
+        if t_h["side"] == "BUY":
+            p_h["shares"] += t_h["shares"]
+            p_h["cost"] += t_h["shares"] * t_h["price"]
+        elif p_h["shares"] > 1e-9:
+            q_h = min(t_h["shares"], p_h["shares"])
+            avg_h = p_h["cost"] / p_h["shares"]
+            p_h["cost"] -= avg_h * q_h
+            p_h["shares"] -= q_h
+            p_h["realized"] += (t_h["price"] - avg_h) * q_h
+        if p_h["shares"] <= 1e-9:
+            p_h["shares"], p_h["cost"] = 0.0, 0.0
+        a_h = dict(t_h)
+        a_h["total_after"] = p_h["shares"]
+        a_h["avg_after"] = (p_h["cost"] / p_h["shares"]) if p_h["shares"] > 0 else None
+        ann.append(a_h)
+    for p_h in pos.values():
+        p_h["avg"] = (p_h["cost"] / p_h["shares"]) if p_h["shares"] > 0 else 0.0
+    return pos, ann
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _hold_quote(ticker: str) -> dict:
+    """Current price + previous close (for Daily P/L)."""
+    out = {"price": None, "prev": None}
+    tk_q = str(ticker or "").strip().upper()
+    if not tk_q:
+        return out
+    for host_q in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            resp_q = requests.get(
+                f"{host_q}/v8/finance/chart/{quote_plus(tk_q)}?range=1d&interval=1m",
+                headers=OPENINSIDER_HEADERS, timeout=10,
+            )
+            if resp_q.status_code != 200:
+                continue
+            res_q = ((resp_q.json() or {}).get("chart") or {}).get("result") or []
+            if not res_q:
+                continue
+            meta_q = res_q[0].get("meta") or {}
+            px_q = meta_q.get("regularMarketPrice")
+            pv_q = meta_q.get("chartPreviousClose") or meta_q.get("previousClose")
+            if px_q and float(px_q) > 0:
+                out["price"] = float(px_q)
+                out["prev"] = float(pv_q) if pv_q and float(pv_q) > 0 else None
+                return out
+        except Exception:
+            continue
+    try:
+        px_f = fetch_live_price(tk_q)
+        if px_f:
+            out["price"] = float(px_f)
+    except Exception:
+        pass
+    return out
+
+
+def _hold_rerun() -> None:
+    (st.rerun if hasattr(st, "rerun") else st.experimental_rerun)()
+
+
+def _render_holdings_dashboard(name_map: dict, watch_syms: list) -> None:
+    """'My Watchlists / holding' style dashboard: summary, add position, Holdings + Transactions tabs."""
+    msg_h = st.session_state.pop("_hold_msg", None)
+    txs = _load_holdings()
+    pos, _ann = _hold_replay(txs)
+    rows_h: list[dict] = []
+    mv_tot = cost_tot = day_tot = prev_tot = real_tot = 0.0
+    for sym_h, p_h in sorted(pos.items()):
+        real_tot += p_h["realized"]
+        if p_h["shares"] <= 0:
+            continue
+        q_h = _hold_quote(sym_h)
+        px_h = q_h.get("price")
+        sh_h, cost_h = p_h["shares"], p_h["cost"]
+        if not px_h:
+            px_h = p_h["avg"]                      # price unavailable -> show at cost (P/L = 0)
+        mv_h = px_h * sh_h
+        prev_h = q_h.get("prev")
+        day_h = (px_h - prev_h) * sh_h if prev_h else 0.0
+        mv_tot += mv_h
+        cost_tot += cost_h
+        day_tot += day_h
+        prev_tot += (prev_h * sh_h) if prev_h else mv_h
+        rows_h.append({
+            "Name": p_h.get("name") or name_map.get(sym_h) or sym_h, "Symbol": sym_h, "Type": "BUY",
+            "Amount": sh_h, "Avg Price": p_h["avg"], "Current Price": px_h, "Market Value": mv_h,
+            "Daily P/L": day_h, "Net P/L %": (mv_h - cost_h) / cost_h * 100.0 if cost_h else 0.0,
+            "Net P/L": mv_h - cost_h,
+        })
+    open_pl = mv_tot - cost_tot
+    open_pct = (open_pl / cost_tot * 100.0) if cost_tot else 0.0
+    day_pct = (day_tot / prev_tot * 100.0) if prev_tot else 0.0
+
+    with st.expander("💼 My Holdings Dashboard", expanded=True):
+        if msg_h:
+            st.success(msg_h)
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Market Value", f"${mv_tot:,.0f}")
+        m2.metric("Open P/L", f"{'-' if open_pl < 0 else ''}${abs(open_pl):,.0f}", f"{open_pct:+.2f}%")
+        m3.metric("Daily P/L", f"{'-' if day_tot < 0 else ''}${abs(day_tot):,.0f}", f"{day_pct:+.2f}%")
+        m4.metric("Realized P/L (sold)", f"{'-' if real_tot < 0 else ''}${abs(real_tot):,.0f}")
+
+        st.markdown("**➕ Add Position**")
+        with st.form("hold_add_form", clear_on_submit=True):
+            a1, a2, a3 = st.columns([1.4, 1.4, 0.8])
+            with a1:
+                sym_pick = st.selectbox("Symbol (from watchlist)", ["—"] + list(watch_syms), key="hold_sym_pick")
+            with a2:
+                sym_txt = st.text_input("…or type a symbol (e.g. AAPL)", key="hold_sym_txt")
+            with a3:
+                side_in = st.selectbox("Type", ["BUY", "SELL"], key="hold_side")
+            b1, b2, b3, b4 = st.columns([1, 1, 1, 0.8])
+            with b1:
+                sh_in = st.number_input("Amount (shares)", min_value=0.0, value=0.0, step=1.0, format="%.4f", key="hold_sh")
+            with b2:
+                px_in = st.number_input("Price per share (USD)", min_value=0.0, value=0.0, step=0.01, format="%.4f", key="hold_px")
+            with b3:
+                dt_in = st.date_input("Date", value=pd.Timestamp.today().date(), max_value=pd.Timestamp.today().date(), key="hold_dt")
+            with b4:
+                st.write("")
+                add_ok = st.form_submit_button("Add", use_container_width=True)
+        if add_ok:
+            sym_new = (sym_txt or "").strip().upper() or (sym_pick if sym_pick != "—" else "")
+            if not sym_new:
+                st.error("Please choose or type a symbol.")
+            elif sh_in <= 0 or px_in <= 0:
+                st.error("Amount and price must be bigger than 0.")
+            else:
+                txs.append({
+                    "date": str(dt_in), "symbol": sym_new, "side": side_in, "shares": float(sh_in),
+                    "price": float(px_in), "name": name_map.get(sym_new, ""),
+                })
+                if _save_holdings(txs):
+                    st.session_state["_hold_msg"] = f"Saved: {side_in} {sh_in:,.4g} {sym_new} @ {px_in:,.2f}"
+                    _hold_rerun()
+                else:
+                    st.error("Could not save the holdings file (data/holdings.json).")
+
+        t_hold, t_tx = st.tabs(["Holdings", "Transactions"])
+        with t_hold:
+            if not rows_h:
+                st.caption("No position yet — add your first BUY above. Charts show your buy remarks once a position exists.")
+            else:
+                df_h = pd.DataFrame(rows_h)
+                try:
+                    sty = df_h.style.format({
+                        "Amount": lambda v: f"{v:,.0f}" if abs(v - round(v)) < 1e-9 else f"{v:,.4f}",
+                        "Avg Price": "{:,.2f}", "Current Price": "{:,.2f}", "Market Value": "${:,.0f}",
+                        "Daily P/L": "${:,.0f}", "Net P/L %": "{:+.2f}%", "Net P/L": "${:+,.0f}",
+                    })
+                    _map_fn = getattr(sty, "map", None) or sty.applymap
+                    sty = _map_fn(
+                        lambda v: "color:#16a34a;font-weight:700" if v > 0 else ("color:#dc2626;font-weight:700" if v < 0 else ""),
+                        subset=["Daily P/L", "Net P/L %", "Net P/L"],
+                    )
+                    show_h = sty
+                except Exception:
+                    show_h = df_h
+                try:
+                    st.dataframe(show_h, use_container_width=True, hide_index=True)
+                except TypeError:
+                    st.dataframe(show_h, width="stretch", hide_index=True)
+            if st.button("🔄 Refresh prices", key="hold_refresh"):
+                _hold_quote.clear()
+                _hold_rerun()
+        with t_tx:
+            st.caption("Edit or delete rows, then press Save. (Type: BUY / SELL)")
+            tx_df = pd.DataFrame({
+                "Date": pd.to_datetime(pd.Series([t["date"] for t in txs], dtype="object"), errors="coerce").dt.date,
+                "Symbol": pd.Series([t["symbol"] for t in txs], dtype="object"),
+                "Type": pd.Series([t["side"] for t in txs], dtype="object"),
+                "Amount": pd.Series([t["shares"] for t in txs], dtype="float"),
+                "Price": pd.Series([t["price"] for t in txs], dtype="float"),
+                "Name": pd.Series([t["name"] for t in txs], dtype="object"),
+            })
+            tx_cfg = {
+                "Date": st.column_config.DateColumn("Date"),
+                "Type": st.column_config.SelectboxColumn("Type", options=["BUY", "SELL"], required=True),
+                "Amount": st.column_config.NumberColumn("Amount", min_value=0.0, format="%.4f"),
+                "Price": st.column_config.NumberColumn("Price", min_value=0.0, format="%.4f"),
+            }
+            try:
+                tx_ed = st.data_editor(tx_df, num_rows="dynamic", use_container_width=True, hide_index=True,
+                                       column_config=tx_cfg, key="hold_tx_editor")
+            except TypeError:
+                tx_ed = st.data_editor(tx_df, num_rows="dynamic", width="stretch", hide_index=True,
+                                       column_config=tx_cfg, key="hold_tx_editor")
+            if st.button("💾 Save transaction changes", key="hold_tx_save"):
+                new_txs: list[dict] = []
+                for _i, r_e in tx_ed.iterrows():
+                    try:
+                        s_e = str(r_e.get("Symbol") or "").strip().upper()
+                        sh_e, px_e = float(r_e.get("Amount")), float(r_e.get("Price"))
+                        if not s_e or not (sh_e > 0) or not (px_e > 0):
+                            continue
+                        d_e = pd.to_datetime(r_e.get("Date"), errors="coerce")
+                        new_txs.append({
+                            "date": "" if pd.isna(d_e) else str(d_e.date()), "symbol": s_e,
+                            "side": "SELL" if str(r_e.get("Type") or "BUY").upper() == "SELL" else "BUY",
+                            "shares": sh_e, "price": px_e,
+                            "name": str(r_e.get("Name") or "").strip() if not pd.isna(r_e.get("Name")) else "",
+                        })
+                    except Exception:
+                        continue
+                if _save_holdings(new_txs):
+                    st.session_state["_hold_msg"] = f"Transactions saved ({len(new_txs)} rows)."
+                    _hold_rerun()
+                else:
+                    st.error("Could not save the holdings file (data/holdings.json).")
+
+
+
+# ---------------------------------------------------------------------------------------------
 # Full-screen chart page: opened in a new window when a 'Nama Syarikat' link is clicked.
 # Shows the CORRECT stock (candlestick) with horizontal lines from 'Cadangan Harga Beli (Suggested Buy)'.
 # ---------------------------------------------------------------------------------------------
@@ -3462,6 +3726,62 @@ def _popup_crosshair_script(intraday: bool) -> str:
     return _POPUP_CROSSHAIR_JS.replace("__INTRADAY__", "true" if intraday else "false")
 
 
+def _popup_add_my_trades(fig: go.Figure, pdf: pd.DataFrame, trades: list[dict], intraday: bool,
+                         price_off: float) -> None:
+    """My own BUY / SELL transactions of this stock: marker + remark (amount, price, total shares after)."""
+    if not trades or pdf is None or pdf.empty:
+        return
+    times = pdf["time"].reset_index(drop=True)
+    n_t = len(times)
+    med = times.diff().dropna().median() if n_t > 2 else pd.Timedelta(days=1)
+    guard = max(pd.Timedelta(days=5), med * 2)
+    mapped: list[tuple[dict, int]] = []
+    for t_m in trades:
+        if not t_m.get("date"):
+            continue
+        d_m = pd.Timestamp(t_m["date"])
+        if intraday:
+            idx = int(times.searchsorted(d_m, side="left"))
+            if idx >= n_t or d_m < times.iloc[0] - pd.Timedelta(days=1):
+                continue
+        else:
+            idx = int(times.searchsorted(d_m, side="right")) - 1
+            if idx < 0 or d_m - times.iloc[-1] > guard:
+                continue
+        mapped.append((t_m, idx))
+    if not mapped:
+        return
+    for side_m, symb, colr, lbl in (("BUY", "triangle-up", "#e879f9", "My BUY"), ("SELL", "triangle-down", "#fb7185", "My SELL")):
+        pts = [(t_m, i_m) for t_m, i_m in mapped if t_m["side"] == side_m]
+        if not pts:
+            continue
+        xs, ys, tx = [], [], []
+        for t_m, i_m in pts:
+            row_c = pdf.iloc[i_m]
+            ys.append(float(row_c["low"]) - price_off if side_m == "BUY" else float(row_c["high"]) + price_off)
+            xs.append(times.iloc[i_m])
+            tx.append(
+                f"<b>My {side_m}</b> {t_m['shares']:,.4g} @ {t_m['price']:,.2f}<br>{t_m['date']}"
+                f"<br>Total after: {t_m['total_after']:,.4g} sh"
+                + (f" · avg {t_m['avg_after']:,.2f}" if t_m.get("avg_after") else "")
+            )
+        fig.add_trace(
+            go.Scatter(x=xs, y=ys, mode="markers", name=lbl, text=tx, hovertemplate="%{text}<extra></extra>",
+                       marker=dict(symbol=symb, size=14, color=colr, line=dict(color="#ffffff", width=1.2))),
+            row=1, col=1,
+        )
+    for t_m, i_m in mapped[-10:]:
+        row_c = pdf.iloc[i_m]
+        is_buy = t_m["side"] == "BUY"
+        colr = "#e879f9" if is_buy else "#fb7185"
+        fig.add_annotation(
+            x=times.iloc[i_m], y=float(row_c["low"]) - price_off if is_buy else float(row_c["high"]) + price_off,
+            xref="x", yref="y", ax=0, ay=44 if is_buy else -44, showarrow=True, arrowhead=2, arrowcolor=colr,
+            text=f"<b>{t_m['side']}</b> {t_m['shares']:,.4g} @ {t_m['price']:,.2f}<br>Total {t_m['total_after']:,.4g} sh",
+            font=dict(color="#ffffff", size=11), bgcolor=colr, bordercolor=colr, borderpad=3, opacity=0.95,
+        )
+
+
 _popup_tk = st.query_params.get("iswd_chart")
 if _popup_tk:
     import streamlit.components.v1 as _cmp_popup
@@ -3501,6 +3821,12 @@ if _popup_tk:
             _popup_data = [_by_t[k_x] for k_x in sorted(_by_t)]
     if not _popup_data:
         _popup_data = _fetch_popup_ohlc(_popup_tk)
+    # my own position in this stock (from the My Holdings Dashboard); nothing is drawn if I never bought it
+    _hold_pos_all, _hold_ann_all = _hold_replay(_load_holdings())
+    _my_pos = _hold_pos_all.get(_popup_tk)
+    if _my_pos and _my_pos.get("shares", 0) <= 0:
+        _my_pos = None
+    _my_trades = [t_x for t_x in _hold_ann_all if t_x["symbol"] == _popup_tk] if _my_pos else []
 
     st.markdown(
         "<style>"
@@ -3558,6 +3884,11 @@ if _popup_tk:
             + (f"Live: **{_last_p['close']:,.2f}**" if _live_px else f"Last close: **{_last_p['close']:,.2f}**")
             + f" ({_last_p['time'].strftime(_t_fmt_hdr)}) &nbsp;|&nbsp; "
             + (f"Suggested Buy: **USD {_lv['buy']:,.2f}**" if _has_buy else "⚠️ **Tiada cadangan harga beli**")
+            + (
+                f" &nbsp;|&nbsp; 💼 **{_my_pos['shares']:,.4g}** sh @ **{_my_pos['avg']:,.2f}** → "
+                f"**{(float(_last_p['close']) / _my_pos['avg'] - 1) * 100:+.2f}%**"
+                if _my_pos and _my_pos.get("avg") else ""
+            )
         )
         st.caption(_status_txt + "  ·  ⇧ Shift + drag on the chart = measure % / bars / days (Esc = clear)")
     with _hdr_r:
@@ -3634,6 +3965,26 @@ document.getElementById("fs").onclick = function () {
     if _lv.get("sl"):
         _popup_hline(_lv["sl"], "#ef4444", 1.6, "dot", f"SL {_lv['sl']:,.2f}", 11, False)
 
+    # ---- my position: average buy price, current price and the % change between them
+    if _my_pos and _my_pos.get("avg"):
+        _my_avg = float(_my_pos["avg"])
+        _my_now = float(_last_p["close"])
+        _my_pct = (_my_now / _my_avg - 1.0) * 100.0
+        _my_amt = (_my_now - _my_avg) * float(_my_pos["shares"])
+        _my_up = _my_now >= _my_avg
+        _my_col = "#22c55e" if _my_up else "#ef4444"
+        _popup_hline(_my_avg, "#e879f9", 1.9, "dashdot",
+                     f"My Avg Buy {_my_avg:,.2f} · {_my_pos['shares']:,.4g} sh", 12, not _my_up)
+        _popup_hline(_my_now, _my_col, 1.0, "dot",
+                     f"Now {_my_now:,.2f} · {_my_pct:+.2f}% ({'+' if _my_amt >= 0 else '-'}${abs(_my_amt):,.0f})", 12, _my_up)
+        _fig_p.add_shape(type="line", x0=_pdf["time"].iloc[-1], x1=_pdf["time"].iloc[-1], y0=_my_avg, y1=_my_now,
+                         xref="x", yref="y", line=dict(color=_my_col, width=4))
+        _fig_p.add_annotation(
+            x=_pdf["time"].iloc[-1], y=(_my_avg + _my_now) / 2.0, xref="x", yref="y", xanchor="right", xshift=-8,
+            showarrow=False, text=f"<b>{_my_pct:+.2f}%</b>", font=dict(color="#ffffff", size=13),
+            bgcolor=_my_col, borderpad=3,
+        )
+
     # keep every line inside the visible price range
     # (all history since 2019 is loaded; the first view shows only the chosen window)
     _view_days = _POPUP_VIEWS.get(_view_sel)
@@ -3661,6 +4012,9 @@ document.getElementById("fs").onclick = function () {
     _ev_tbl = _popup_add_events(
         _fig_p, _pdf, _ev_list, bool(_tf_cfg["intraday"]), price_off=(_y_hi - _y_lo) * 0.02,
     )
+
+    if _my_trades:
+        _popup_add_my_trades(_fig_p, _pdf, _my_trades, bool(_tf_cfg["intraday"]), price_off=(_y_hi - _y_lo) * 0.045)
 
     # ---- x axis: skip closed days/hours, keep empty room on the right for the remarks
     if _tf_cfg["interval"] in ("1wk", "1mo"):
@@ -4441,6 +4795,21 @@ with tab_watchlist:
             )
         except Exception:
             st.markdown(f"[🖥️ Open Investing.com Chart]({INVESTING_CHART_URL})")
+
+        # ---- My Holdings dashboard (sits above "Suggest Price to Enter Level")
+        try:
+            from urllib.parse import unquote_plus as _unq_h
+
+            _hold_names: dict[str, str] = {}
+            if "Nama Syarikat" in wl_df.columns and "Ticker" in wl_df.columns:
+                for _nm_h, _tk_h in zip(wl_df["Nama Syarikat"], wl_df["Ticker"]):
+                    _s_h = str(_nm_h or "")
+                    if "#" in _s_h:
+                        _hold_names[str(_tk_h or "").strip().upper()] = _unq_h(_s_h.split("#", 1)[1])
+            _hold_syms = sorted({str(t_h).strip().upper() for t_h in wl_df["Ticker"].dropna()}) if "Ticker" in wl_df.columns else []
+            _render_holdings_dashboard(_hold_names, _hold_syms)
+        except Exception as _e_hold:
+            st.warning(f"Holdings dashboard could not be shown: {_e_hold}")
 
         # ---- Line chart: "Suggest price to enter level" based on the Cadangan Harga Beli (Suggested Buy) column
         if SUGGESTED_BUY_COL in wl_view.columns and "Ticker" in wl_view.columns:
