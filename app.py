@@ -4794,7 +4794,18 @@ if _popup_tk:
         )
         st.caption(_status_txt + "  ·  ⇧ Shift + drag on the chart = measure % / bars / days (Esc = clear)")
     with _hdr_r:
+        try:
+            _shot_l1 = f"{_popup_tk} — {_popup_nm}"
+            _shot_l2 = (
+                (f"Live: {_last_p['close']:,.2f}" if _live_px else f"Last close: {_last_p['close']:,.2f}")
+                + f"  ({_last_p['time'].strftime(_t_fmt_hdr)})"
+                + (f"   |   Suggested Buy: USD {_lv['buy']:,.2f}" if _has_buy else "")
+                + f"   |   TF: {_tf_sel}"
+            )
+        except Exception:
+            _shot_l1, _shot_l2 = str(_popup_tk), ""
         _cmp_popup.html(
+            "<script>window.__ISWD_SHOT=" + json.dumps({"l1": _shot_l1, "l2": _shot_l2}) + ";</script>" +
             """
 <button id="fs" style="padding:6px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;">🖥️ Fullscreen</button>
 <button id="shot" title="Save chart as PNG" style="padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;margin-left:4px;">📸</button>
@@ -4856,10 +4867,27 @@ document.getElementById("fs").onclick = function () {
     var SC = 2;
     var url = await P.Plotly.toImage(gd, {format: "png", width: W, height: H, scale: SC});
     var base = await loadImg(url);
+    var T = window.__ISWD_SHOT || {l1: "", l2: ""};
+    var HB = (T.l1 || T.l2) ? 56 * SC : 0;       // title bar height
     var cv = document.createElement("canvas");
-    cv.width = base.width; cv.height = base.height;
+    cv.width = base.width; cv.height = base.height + HB;
     var cx = cv.getContext("2d");
-    cx.drawImage(base, 0, 0);
+    var bgc = "#0f172a";
+    try {
+      var t0 = document.createElement("canvas"); t0.width = 3; t0.height = 3;
+      var t1 = t0.getContext("2d"); t1.drawImage(base, 0, 0);
+      var px = t1.getImageData(1, 1, 1, 1).data;
+      if (px[3] > 0) { bgc = "rgb(" + px[0] + "," + px[1] + "," + px[2] + ")"; }
+    } catch (e) {}
+    cx.fillStyle = bgc; cx.fillRect(0, 0, cv.width, cv.height);
+    cx.drawImage(base, 0, HB);
+    if (HB) {
+      cx.textBaseline = "alphabetic";
+      cx.fillStyle = "#f1f5f9"; cx.font = "700 " + (22 * SC) + "px Arial, sans-serif";
+      cx.fillText(T.l1 || "", 14 * SC, 26 * SC);
+      cx.fillStyle = "#94a3b8"; cx.font = "400 " + (14 * SC) + "px Arial, sans-serif";
+      cx.fillText(T.l2 || "", 14 * SC, 46 * SC);
+    }
     // overlay svg(s) drawn by the pattern script live outside plotly's own svg -> add them manually
     var ovs = host.querySelectorAll("svg[data-iswd-mp]");
     for (var k = 0; k < ovs.length; k++) {
@@ -4873,8 +4901,8 @@ document.getElementById("fs").onclick = function () {
         cl.removeAttribute("style");
         var xml = new XMLSerializer().serializeToString(cl);
         var im = await loadImg("data:image/svg+xml;charset=utf-8," + encodeURIComponent(xml));
-        cx.drawImage(im, (orr.left - hr.left) * cv.width / W, (orr.top - hr.top) * cv.height / H,
-                     orr.width * cv.width / W, orr.height * cv.height / H);
+        cx.drawImage(im, (orr.left - hr.left) * cv.width / W, (orr.top - hr.top) * base.height / H + HB,
+                     orr.width * cv.width / W, orr.height * base.height / H);
       } catch (e) {}
     }
     return cv;
