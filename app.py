@@ -4684,7 +4684,7 @@ if _popup_tk:
     _popup_tk = str(_popup_tk).strip().upper()
     _popup_nm = str(st.query_params.get("iswd_nm") or _popup_tk)
     _lv = {k: _qp_float(f"iswd_{k}") for k in ("buy", "lo", "hi", "sl")}
-    _hdr_l, _hdr_m, _hdr_r = st.columns([5, 3.4, 1.3])
+    _hdr_l, _hdr_m, _hdr_r = st.columns([4.4, 3.4, 2.2])
     _tf_keys = list(_POPUP_TF.keys())
     with _hdr_m:
         _tf_sel = st.radio(
@@ -4797,7 +4797,9 @@ if _popup_tk:
         _cmp_popup.html(
             """
 <button id="fs" style="padding:6px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;">🖥️ Fullscreen</button>
-<span id="hint" style="color:#94a3b8;font:11px Arial;margin-left:6px;"></span>
+<button id="shot" title="Save chart as PNG" style="padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;margin-left:4px;">📸</button>
+<button id="cpy" title="Copy chart image to clipboard (paste anywhere)" style="padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;margin-left:4px;">📋 Copy</button>
+<span id="hint" style="color:#94a3b8;font:11px Arial;margin-left:6px;white-space:nowrap;"></span>
 <script>
 (function () {
   function poke() { try { window.parent.dispatchEvent(new Event("resize")); } catch (e) {} }
@@ -4821,6 +4823,100 @@ document.getElementById("fs").onclick = function () {
     } catch (e) { tryNext(i + 1); }
   })(0);
 };
+
+/* ---------- screenshot / copy image of the chart ---------- */
+(function () {
+  var hint = document.getElementById("hint");
+  function say(t, ms) { hint.textContent = t; if (ms) { setTimeout(function () { if (hint.textContent === t) { hint.textContent = ""; } }, ms); } }
+  function loadImg(src) {
+    return new Promise(function (res, rej) {
+      var im = new Image();
+      im.onload = function () { res(im); };
+      im.onerror = function () { rej(new Error("img")); };
+      im.src = src;
+    });
+  }
+  function findGd(PD) {
+    var all = PD.querySelectorAll(".js-plotly-plot"), best = null, area = 0;
+    for (var i = 0; i < all.length; i++) {
+      var r = all[i].getBoundingClientRect();
+      if (r.width * r.height > area) { area = r.width * r.height; best = all[i]; }
+    }
+    return best;
+  }
+  // builds a canvas with the plotly chart + the pattern overlay (Head & Shoulders etc.)
+  async function renderChart() {
+    var P = window.parent, PD = P.document;
+    var gd = findGd(PD);
+    if (!gd) { throw new Error("Chart not found"); }
+    if (!P.Plotly) { throw new Error("Plotly still loading - try again"); }
+    var host = gd.querySelector(".svg-container") || gd;
+    var hr = host.getBoundingClientRect();
+    var W = Math.round(hr.width), H = Math.round(hr.height);
+    var SC = 2;
+    var url = await P.Plotly.toImage(gd, {format: "png", width: W, height: H, scale: SC});
+    var base = await loadImg(url);
+    var cv = document.createElement("canvas");
+    cv.width = base.width; cv.height = base.height;
+    var cx = cv.getContext("2d");
+    cx.drawImage(base, 0, 0);
+    // overlay svg(s) drawn by the pattern script live outside plotly's own svg -> add them manually
+    var ovs = host.querySelectorAll("svg[data-iswd-mp]");
+    for (var k = 0; k < ovs.length; k++) {
+      try {
+        var o = ovs[k], orr = o.getBoundingClientRect();
+        var cl = o.cloneNode(true);
+        cl.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+        cl.setAttribute("width", Math.round(orr.width));
+        cl.setAttribute("height", Math.round(orr.height));
+        cl.setAttribute("viewBox", "0 0 " + Math.round(orr.width) + " " + Math.round(orr.height));
+        cl.removeAttribute("style");
+        var xml = new XMLSerializer().serializeToString(cl);
+        var im = await loadImg("data:image/svg+xml;charset=utf-8," + encodeURIComponent(xml));
+        cx.drawImage(im, (orr.left - hr.left) * cv.width / W, (orr.top - hr.top) * cv.height / H,
+                     orr.width * cv.width / W, orr.height * cv.height / H);
+      } catch (e) {}
+    }
+    return cv;
+  }
+  function toBlob(cv) { return new Promise(function (res) { cv.toBlob(res, "image/png"); }); }
+  function stamp() {
+    var d = new Date(), z = function (n) { return (n < 10 ? "0" : "") + n; };
+    return d.getFullYear() + z(d.getMonth() + 1) + z(d.getDate()) + "-" + z(d.getHours()) + z(d.getMinutes()) + z(d.getSeconds());
+  }
+  function download(blob) {
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "chart_" + stamp() + ".png";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+  }
+
+  document.getElementById("shot").onclick = async function () {
+    say("⏳ ...");
+    try { download(await toBlob(await renderChart())); say("✅ Saved", 3000); }
+    catch (e) { say("❌ " + (e && e.message ? e.message : "failed"), 5000); }
+  };
+
+  document.getElementById("cpy").onclick = async function () {
+    say("⏳ ...");
+    var blobP = renderChart().then(toBlob);   // promise keeps the click gesture valid for the clipboard
+    var done = false, lastErr = null;
+    var navs = [navigator];
+    try { navs.push(window.parent.navigator); } catch (e) {}
+    for (var i = 0; i < navs.length && !done; i++) {
+      try {
+        if (navs[i].clipboard && window.ClipboardItem) {
+          await navs[i].clipboard.write([new ClipboardItem({"image/png": blobP})]);
+          done = true;
+        }
+      } catch (e) { lastErr = e; }
+    }
+    if (done) { say("✅ Copied - paste with Ctrl+V", 4000); return; }
+    try { download(await blobP); say("⚠️ Clipboard blocked - saved PNG instead", 6000); }
+    catch (e) { say("❌ " + (lastErr && lastErr.message ? lastErr.message : (e && e.message) || "failed"), 5000); }
+  };
+})();
 </script>
 """ + _popup_crosshair_script(bool(_tf_cfg["intraday"])) + _POPUP_PATTERN_JS,
             height=42,
