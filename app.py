@@ -6416,27 +6416,9 @@ with tab2:
                         changes_table[f"Δ % ({prev_d_t} → {d_t})"] = pct_ser.round(2).values
                     prev_d_t = d_t
 
-                _t2_cfg = _build_number_column_config(changes_table)
-                _t2_cfg["Movement Graph (Shares)"] = st.column_config.LineChartColumn(
-                    "Movement Graph (Shares)",
-                    help="Shares held on each snapshot date shown below (left → right = oldest → newest).",
-                    width="medium",
-                )
-                for c_pct in [c_n for c_n in changes_table.columns if str(c_n).startswith("Δ %")]:
-                    _t2_cfg[c_pct] = st.column_config.NumberColumn(c_pct, format="%.2f%%")
-                st.dataframe(
-                    changes_table,
-                    use_container_width=True,
-                    hide_index=True,
-                    height=450,
-                    column_config=_t2_cfg,
-                )
-                st.caption(
-                    "Blank Shares = stock not held on that date. Δ Shares / Δ % compare each date with the snapshot date "
-                    "just before it (Δ % is blank when the earlier date held none). The graph plots shares across the dates shown."
-                )
+                # Same table, drawn as HTML so the Movement Graph hover can show: share value + date (yy-mm-dd, yellow)
+                import streamlit.components.v1 as _cmp_mg
 
-                # ---- Movement Graph (Shares) with hover: share value + date (yy-mm-dd, yellow) below it
                 def _t2_short_date(d_x) -> str:
                     try:
                         dt_x = pd.to_datetime(str(d_x), errors="coerce")
@@ -6446,87 +6428,137 @@ with tab2:
                         pass
                     return str(d_x)
 
-                _t2_dates_short = [_t2_short_date(d_t) for d_t in _t2_shown]
-                _t2_rows_js = []
-                for _i_r in range(min(len(changes_table), 500)):
-                    _vals_r = _spark_vals[_i_r] if _i_r < len(_spark_vals) else []
-                    _t2_rows_js.append({
-                        "t": str(changes_table["Ticker"].iloc[_i_r]),
-                        "n": str(changes_table["Name"].iloc[_i_r]),
-                        "a": str(changes_table["Action (Purchase / Sell)"].iloc[_i_r]),
-                        "v": [float(x_v) for x_v in _vals_r],
-                    })
-                if _t2_rows_js and len(_t2_dates_short) == len(_t2_rows_js[0]["v"]):
-                    import streamlit.components.v1 as _cmp_mg
-                    _mg_json = json.dumps(
-                        {"rows": _t2_rows_js, "dates": _t2_dates_short}, ensure_ascii=False
-                    ).replace("</", "<\\/")
-                    _mg_html = """
+                _mg_cols = list(changes_table.columns)
+                _mg_pct_cols = [c_n for c_n in _mg_cols if str(c_n).startswith("Δ %")]
+                _mg_rows = []
+                for _i_r in range(len(changes_table)):
+                    _row_r = []
+                    for c_n in _mg_cols:
+                        v_c = changes_table[c_n].iloc[_i_r]
+                        if c_n == "Movement Graph (Shares)":
+                            _row_r.append([float(x_v) for x_v in (v_c or [])])
+                        elif isinstance(v_c, (int, float)) and not isinstance(v_c, bool):
+                            _row_r.append(None if pd.isna(v_c) else float(v_c))
+                        else:
+                            _row_r.append(None if (v_c is None or (not isinstance(v_c, str) and pd.isna(v_c))) else str(v_c))
+                    _mg_rows.append(_row_r)
+                _mg_payload = {
+                    "cols": [str(c_n) for c_n in _mg_cols],
+                    "pct": [str(c_n) for c_n in _mg_pct_cols],
+                    "graph": "Movement Graph (Shares)",
+                    "dates": [_t2_short_date(d_t) for d_t in _t2_shown],
+                    "rows": _mg_rows,
+                }
+                _mg_json = json.dumps(_mg_payload, ensure_ascii=False).replace("</", "<\\/")
+                _mg_html = """
 <style>
-  body{margin:0;background:#0e1117;color:#fafafa;font-family:"Source Sans Pro",Arial,sans-serif;font-size:13px}
-  .wrap{max-height:__H__px;overflow:auto}
-  table{border-collapse:collapse;width:100%}
-  th{position:sticky;top:0;background:#1a1d24;text-align:left;padding:6px 8px;font-weight:600;border-bottom:1px solid #333;z-index:3}
-  td{padding:4px 8px;border-bottom:1px solid #222;vertical-align:middle}
-  .gcell{position:relative;width:230px;height:46px;background:#2b1f22;border:1px solid #d6334d;border-radius:3px}
+  html,body{margin:0;background:#0e1117;color:#fafafa;font-family:"Source Sans Pro",Arial,sans-serif;font-size:14px}
+  .wrap{height:448px;overflow:auto;border:1px solid #2b2d36;border-radius:4px}
+  table{border-collapse:collapse;min-width:100%}
+  th{position:sticky;top:0;background:#1a1d24;text-align:left;padding:8px 8px;font-weight:600;border-bottom:1px solid #3a3d48;border-right:1px solid #2b2d36;white-space:nowrap;cursor:pointer;z-index:3;user-select:none}
+  td{padding:6px 8px;border-bottom:1px solid #262830;border-right:1px solid #1d2028;white-space:nowrap;vertical-align:middle}
+  td.num{text-align:right}
+  td.none{color:#7b7f8c}
+  th.num{text-align:right}
+  .gcell{position:relative;width:200px;height:26px;background:transparent}
   .gcell svg{display:block;cursor:crosshair}
-  .tip{position:absolute;left:6px;top:2px;display:none;pointer-events:none;line-height:1.15;text-shadow:0 0 3px #000}
+  .tip{position:absolute;left:4px;top:-4px;display:none;pointer-events:none;line-height:1.1;background:rgba(43,31,34,.95);border:1px solid #d6334d;border-radius:3px;padding:2px 6px;z-index:5}
   .tip .v{color:#fff;font-size:12px;font-weight:600}
   .tip .d{color:#ffd400;font-size:10px}
 </style>
-<div class="wrap"><table id="tb"><thead><tr>
-<th>Ticker</th><th>Name</th><th>Action (Purchase / Sell)</th><th>Movement Graph (Shares)</th>
-</tr></thead><tbody></tbody></table></div>
+<div class="wrap"><table id="tb"><thead><tr></tr></thead><tbody></tbody></table></div>
 <script>
-const DATA = __DATA__;
-const W = 228, Hh = 44, PAD = 4;
+const P = __DATA__;
 const NS = "http://www.w3.org/2000/svg";
+const W = 196, Hh = 26, PAD = 3;
+const GI = P.cols.indexOf(P.graph);
+const fmtN = v => v.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const fmtV = v => (Math.abs(v - Math.round(v)) < 1e-9 ? String(Math.round(v)) : v.toFixed(2));
-const tbody = document.querySelector("#tb tbody");
-DATA.rows.forEach(r => {
-  const tr = document.createElement("tr");
-  [r.t, r.n, r.a].forEach(txt => { const td = document.createElement("td"); td.textContent = txt; tr.appendChild(td); });
-  const td = document.createElement("td");
+let sortCol = -1, sortAsc = true;
+const isNumCol = c => P.rows.some(r => typeof r[c] === "number") && c !== GI;
+const numCols = P.cols.map((_, c) => isNumCol(c));
+
+const headTr = document.querySelector("#tb thead tr");
+P.cols.forEach((name, c) => {
+  const th = document.createElement("th");
+  th.textContent = name; if (numCols[c]) th.className = "num";
+  th.addEventListener("click", () => { if (c === GI) return; sortAsc = (sortCol === c) ? !sortAsc : true; sortCol = c; render(); });
+  headTr.appendChild(th);
+});
+
+function graphCell(v) {
   const cell = document.createElement("div"); cell.className = "gcell";
   const svg = document.createElementNS(NS, "svg");
   svg.setAttribute("width", W); svg.setAttribute("height", Hh);
-  const v = r.v, n = v.length;
+  const n = v.length;
+  if (n === 0) { cell.appendChild(svg); return cell; }
   const mn = Math.min(...v), mx = Math.max(...v), rg = (mx - mn) || 1;
   const xs = v.map((_, i) => n === 1 ? W / 2 : PAD + i * (W - 2 * PAD) / (n - 1));
   const ys = v.map(x => (mx === mn) ? Hh / 2 : (Hh - PAD) - (x - mn) / rg * (Hh - 2 * PAD));
   const line = document.createElementNS(NS, "polyline");
   line.setAttribute("points", xs.map((x, i) => x.toFixed(1) + "," + ys[i].toFixed(1)).join(" "));
-  line.setAttribute("fill", "none"); line.setAttribute("stroke", "#ff4b5c"); line.setAttribute("stroke-width", "1.8");
+  line.setAttribute("fill", "none"); line.setAttribute("stroke", "#ff4b5c"); line.setAttribute("stroke-width", "1.6");
   svg.appendChild(line);
   const vl = document.createElementNS(NS, "line");
-  vl.setAttribute("y1", 0); vl.setAttribute("y2", Hh); vl.setAttribute("stroke", "#888"); vl.setAttribute("stroke-width", "1"); vl.style.display = "none";
+  vl.setAttribute("y1", 0); vl.setAttribute("y2", Hh); vl.setAttribute("stroke", "#888"); vl.style.display = "none";
   svg.appendChild(vl);
   const dot = document.createElementNS(NS, "circle");
-  dot.setAttribute("r", 3); dot.setAttribute("fill", "#ff4b5c"); dot.style.display = "none";
+  dot.setAttribute("r", 2.6); dot.setAttribute("fill", "#ff4b5c"); dot.style.display = "none";
   svg.appendChild(dot);
   const tip = document.createElement("div"); tip.className = "tip";
   const tv = document.createElement("div"); tv.className = "v";
-  const tdte = document.createElement("div"); tdte.className = "d";
-  tip.appendChild(tv); tip.appendChild(tdte);
+  const td_ = document.createElement("div"); td_.className = "d";
+  tip.appendChild(tv); tip.appendChild(td_);
   svg.addEventListener("mousemove", e => {
-    const box = svg.getBoundingClientRect();
-    const mx_ = e.clientX - box.left;
+    const box = svg.getBoundingClientRect(); const mx_ = e.clientX - box.left;
     let k = 0, best = 1e9;
     xs.forEach((x, i) => { const d = Math.abs(x - mx_); if (d < best) { best = d; k = i; } });
     vl.setAttribute("x1", xs[k]); vl.setAttribute("x2", xs[k]); vl.style.display = "";
     dot.setAttribute("cx", xs[k]); dot.setAttribute("cy", ys[k]); dot.style.display = "";
-    tv.textContent = fmtV(v[k]); tdte.textContent = DATA.dates[k];
+    tv.textContent = fmtV(v[k]); td_.textContent = P.dates[k];
     tip.style.display = "block";
-    tip.style.left = (xs[k] > W / 2 ? 6 : W - 62) + "px";
+    tip.style.left = (xs[k] > W / 2 ? 4 : W - 56) + "px";
   });
   svg.addEventListener("mouseleave", () => { vl.style.display = "none"; dot.style.display = "none"; tip.style.display = "none"; });
-  cell.appendChild(svg); cell.appendChild(tip); td.appendChild(cell); tr.appendChild(td);
-  tbody.appendChild(tr);
-});
+  cell.appendChild(svg); cell.appendChild(tip);
+  return cell;
+}
+
+function render() {
+  let idx = P.rows.map((_, i) => i);
+  if (sortCol >= 0) {
+    idx.sort((a, b) => {
+      const x = P.rows[a][sortCol], y = P.rows[b][sortCol];
+      if (x === null && y === null) return 0;
+      if (x === null) return 1; if (y === null) return -1;
+      const r = (typeof x === "number" && typeof y === "number") ? x - y : String(x).localeCompare(String(y));
+      return sortAsc ? r : -r;
+    });
+  }
+  const tb = document.querySelector("#tb tbody"); tb.innerHTML = "";
+  idx.forEach(i => {
+    const r = P.rows[i]; const tr = document.createElement("tr");
+    P.cols.forEach((name, c) => {
+      const td = document.createElement("td"); const v = r[c];
+      if (c === GI) { td.appendChild(graphCell(v)); }
+      else if (numCols[c]) {
+        td.className = "num";
+        if (v === null) { td.textContent = "None"; td.className = "num none"; }
+        else td.textContent = fmtN(v) + (P.pct.indexOf(name) >= 0 ? "%" : "");
+      } else { td.textContent = v === null ? "" : v; }
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  });
+}
+render();
 </script>
-""".replace("__DATA__", _mg_json).replace("__H__", "450")
-                    st.markdown("**📈 Movement Graph (Shares) — hover to see shares + date (yy-mm-dd)**")
-                    _cmp_mg.html(_mg_html, height=470, scrolling=False)
+""".replace("__DATA__", _mg_json)
+                _cmp_mg.html(_mg_html, height=460, scrolling=False)
+                st.caption(
+                    "Blank Shares = stock not held on that date. Δ Shares / Δ % compare each date with the snapshot date "
+                    "just before it (Δ % is blank when the earlier date held none). The graph plots shares across the dates shown."
+                )
 
         st.divider()
         st.subheader("📅 Buy / Sell Events in Date Range (From → To)")
