@@ -6428,6 +6428,10 @@ with tab2:
                         pass
                     return str(d_x)
 
+                try:
+                    _mg_theme = "light" if str(st.context.theme.type).lower() == "light" else "dark"
+                except Exception:
+                    _mg_theme = "dark"
                 _mg_cols = list(changes_table.columns)
                 _mg_pct_cols = [c_n for c_n in _mg_cols if str(c_n).startswith("Δ %")]
                 _mg_rows = []
@@ -6452,25 +6456,29 @@ with tab2:
                 _mg_json = json.dumps(_mg_payload, ensure_ascii=False).replace("</", "<\\/")
                 _mg_html = """
 <style>
-  html,body{margin:0;background:#0e1117;color:#fafafa;font-family:"Source Sans Pro",Arial,sans-serif;font-size:14px}
-  .wrap{height:448px;overflow:auto;border:1px solid #2b2d36;border-radius:4px}
-  table{border-collapse:collapse;min-width:100%}
-  th{position:sticky;top:0;background:#1a1d24;text-align:left;padding:8px 8px;font-weight:600;border-bottom:1px solid #3a3d48;border-right:1px solid #2b2d36;white-space:nowrap;cursor:pointer;z-index:3;user-select:none}
-  td{padding:6px 8px;border-bottom:1px solid #262830;border-right:1px solid #1d2028;white-space:nowrap;vertical-align:middle}
-  td.num{text-align:right}
-  td.none{color:#7b7f8c}
-  th.num{text-align:right}
-  .gcell{position:relative;width:200px;height:26px;background:transparent}
-  .gcell svg{display:block;cursor:crosshair}
-  .tip{position:absolute;left:4px;top:-4px;display:none;pointer-events:none;line-height:1.1;background:rgba(43,31,34,.95);border:1px solid #d6334d;border-radius:3px;padding:2px 6px;z-index:5}
+  @import url('https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600&display=swap');
+  :root{color-scheme:dark;--bg:#0e1117;--hd:#262730;--tx:#fafafa;--mut:#808495;--ln:rgba(250,250,250,.12);--bd:rgba(250,250,250,.2)}
+  html.light{color-scheme:light;--bg:#ffffff;--hd:#f0f2f6;--tx:#31333f;--mut:#9a9da8;--ln:rgba(49,51,63,.12);--bd:rgba(49,51,63,.2)}
+  html,body{margin:0;background:transparent;color:var(--tx);font-family:"Source Sans 3","Source Sans Pro","Source Sans",Arial,sans-serif;font-size:14px}
+  .wrap{height:448px;overflow:auto;background:var(--bg);border:1px solid var(--bd);border-radius:8px;box-sizing:border-box}
+  table{border-collapse:separate;border-spacing:0;min-width:100%}
+  th{position:sticky;top:0;background:var(--hd);text-align:left;height:35px;padding:0 8px;font-weight:600;border-bottom:1px solid var(--ln);border-right:1px solid var(--ln);white-space:nowrap;cursor:pointer;z-index:3;user-select:none}
+  td{height:34px;padding:0 8px;border-bottom:1px solid var(--ln);border-right:1px solid var(--ln);white-space:nowrap;vertical-align:middle}
+  td.num,th.num{text-align:right}
+  td.none{color:var(--mut)}
+  td.gtd{width:200px;min-width:200px;padding:0 6px}
+  .gcell{position:relative;width:100%;height:26px}
+  .gcell svg{display:block;width:100%;height:26px;cursor:crosshair}
+  .tip{position:absolute;left:4px;top:-6px;display:none;pointer-events:none;line-height:1.15;background:rgba(43,31,34,.96);border:1px solid #d6334d;border-radius:3px;padding:2px 6px;z-index:5}
   .tip .v{color:#fff;font-size:12px;font-weight:600}
   .tip .d{color:#ffd400;font-size:10px}
 </style>
+<script>document.documentElement.className = "__THEME__";</script>
 <div class="wrap"><table id="tb"><thead><tr></tr></thead><tbody></tbody></table></div>
 <script>
 const P = __DATA__;
 const NS = "http://www.w3.org/2000/svg";
-const W = 196, Hh = 26, PAD = 3;
+const W = 200, Hh = 26, PAD = 3;
 const GI = P.cols.indexOf(P.graph);
 const fmtN = v => v.toLocaleString("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const fmtV = v => (Math.abs(v - Math.round(v)) < 1e-9 ? String(Math.round(v)) : v.toFixed(2));
@@ -6489,7 +6497,7 @@ P.cols.forEach((name, c) => {
 function graphCell(v) {
   const cell = document.createElement("div"); cell.className = "gcell";
   const svg = document.createElementNS(NS, "svg");
-  svg.setAttribute("width", W); svg.setAttribute("height", Hh);
+  svg.setAttribute("viewBox", "0 0 " + W + " " + Hh); svg.setAttribute("preserveAspectRatio", "none");
   const n = v.length;
   if (n === 0) { cell.appendChild(svg); return cell; }
   const mn = Math.min(...v), mx = Math.max(...v), rg = (mx - mn) || 1;
@@ -6497,29 +6505,25 @@ function graphCell(v) {
   const ys = v.map(x => (mx === mn) ? Hh / 2 : (Hh - PAD) - (x - mn) / rg * (Hh - 2 * PAD));
   const line = document.createElementNS(NS, "polyline");
   line.setAttribute("points", xs.map((x, i) => x.toFixed(1) + "," + ys[i].toFixed(1)).join(" "));
-  line.setAttribute("fill", "none"); line.setAttribute("stroke", "#ff4b5c"); line.setAttribute("stroke-width", "1.6");
+  line.setAttribute("fill", "none"); line.setAttribute("stroke", "#ff4b5c"); line.setAttribute("stroke-width", "1.6"); line.setAttribute("vector-effect", "non-scaling-stroke");
   svg.appendChild(line);
   const vl = document.createElementNS(NS, "line");
-  vl.setAttribute("y1", 0); vl.setAttribute("y2", Hh); vl.setAttribute("stroke", "#888"); vl.style.display = "none";
+  vl.setAttribute("y1", 0); vl.setAttribute("y2", Hh); vl.setAttribute("stroke", "#888"); vl.setAttribute("vector-effect", "non-scaling-stroke"); vl.style.display = "none";
   svg.appendChild(vl);
-  const dot = document.createElementNS(NS, "circle");
-  dot.setAttribute("r", 2.6); dot.setAttribute("fill", "#ff4b5c"); dot.style.display = "none";
-  svg.appendChild(dot);
   const tip = document.createElement("div"); tip.className = "tip";
   const tv = document.createElement("div"); tv.className = "v";
   const td_ = document.createElement("div"); td_.className = "d";
   tip.appendChild(tv); tip.appendChild(td_);
   svg.addEventListener("mousemove", e => {
-    const box = svg.getBoundingClientRect(); const mx_ = e.clientX - box.left;
+    const box = svg.getBoundingClientRect(); const mx_ = (e.clientX - box.left) / box.width * W;
     let k = 0, best = 1e9;
     xs.forEach((x, i) => { const d = Math.abs(x - mx_); if (d < best) { best = d; k = i; } });
     vl.setAttribute("x1", xs[k]); vl.setAttribute("x2", xs[k]); vl.style.display = "";
-    dot.setAttribute("cx", xs[k]); dot.setAttribute("cy", ys[k]); dot.style.display = "";
     tv.textContent = fmtV(v[k]); td_.textContent = P.dates[k];
     tip.style.display = "block";
-    tip.style.left = (xs[k] > W / 2 ? 4 : W - 56) + "px";
+    tip.style.left = (xs[k] > W / 2 ? 4 : box.width - 62) + "px";
   });
-  svg.addEventListener("mouseleave", () => { vl.style.display = "none"; dot.style.display = "none"; tip.style.display = "none"; });
+  svg.addEventListener("mouseleave", () => { vl.style.display = "none"; tip.style.display = "none"; });
   cell.appendChild(svg); cell.appendChild(tip);
   return cell;
 }
@@ -6540,7 +6544,7 @@ function render() {
     const r = P.rows[i]; const tr = document.createElement("tr");
     P.cols.forEach((name, c) => {
       const td = document.createElement("td"); const v = r[c];
-      if (c === GI) { td.appendChild(graphCell(v)); }
+      if (c === GI) { td.className = "gtd"; td.appendChild(graphCell(v)); }
       else if (numCols[c]) {
         td.className = "num";
         if (v === null) { td.textContent = "None"; td.className = "num none"; }
@@ -6553,7 +6557,7 @@ function render() {
 }
 render();
 </script>
-""".replace("__DATA__", _mg_json)
+""".replace("__DATA__", _mg_json).replace("__THEME__", _mg_theme)
                 _cmp_mg.html(_mg_html, height=460, scrolling=False)
                 st.caption(
                     "Blank Shares = stock not held on that date. Δ Shares / Δ % compare each date with the snapshot date "
