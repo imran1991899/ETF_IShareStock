@@ -1222,6 +1222,9 @@ def _compute_technical_signals(ticker: str, yf_obj=None) -> dict:
 
 REAL_UPDT_COL = "Real updt"
 SUGGESTED_BUY_COL = "Cadangan Harga Beli (Suggested Buy)"
+DE_ADJ_COL = "Debt/Equity & Adj. Debt/EBITDA"  # one column: D/E | Adjusted (net) Debt / EBITDA
+DE_MAX_OK = 1.5       # D/E ratio (x) at or below this = OK (same rule as before: <= 150%)
+ADJ_DEBT_EBITDA_MAX_OK = 3.0  # Adjusted Debt / EBITDA (x) at or below this = OK (net cash / negative also OK)
 
 _SUGGESTED_BUY_RE = re.compile(
     r"USD\s*([\d,]+(?:\.\d+)?)\s*\((.*)\)\s*\|\s*Zon\s*([\d,]+(?:\.\d+)?)\s*[–-]\s*([\d,]+(?:\.\d+)?)\s*\|\s*SL\s*([\d,]+(?:\.\d+)?)"
@@ -1472,6 +1475,8 @@ def fetch_watchlist_row_data(
     health_status = "⚠️ PERLU SEMAKAN"
     ev_ebit = 0.0
     net_debt_ebitda = 0.0
+    adj_debt_ebitda_val = None
+    de_ok_flag = None
     tier_score = 0
 
     roe_cell = "❌: N/A"
@@ -1690,6 +1695,7 @@ def fetch_watchlist_row_data(
             de_ratio_str = f"{de_ratio_val:.2f}x" if dte_pct else "0.00x"
             de_ok = (dte_pct == 0.0 and tot_debt == 0.0) or (0 < dte_pct <= 150.0)
             de_cell = f"{'✅' if de_ok else '❌'}: {de_ratio_str}"
+            de_ok_flag = bool(de_ok)
             health_checks.append(de_ok)
 
             # Return on Equity (ROE) — with statement & Finviz fallback
@@ -1833,6 +1839,7 @@ def fetch_watchlist_row_data(
                 ev_ebit = round(ev / ebit, 1)
             if ebitda > 0:
                 net_debt_ebitda = round(net_debt / ebitda, 1)
+                adj_debt_ebitda_val = float(net_debt_ebitda)
 
             rev_txt = f"Rev {rev_growth * 100:+.1f}% YoY" if rev_growth is not None else "Laporan Kewangan"
             eps_txt = f" | EPS {eps_val:.2f}" if eps_val is not None else ""
@@ -1885,6 +1892,20 @@ def fetch_watchlist_row_data(
         tier_label = "❌ PANGKAH"
         action_note = "JANGAN BELI / JANGAN ENTRY"
 
+    # Combined cell: "D/E | Adj. Debt/EBITDA" -> all OK = green, all failing = red, mixed = orange with per-value icons
+    _de_txt = de_ratio_str if de_ok_flag is not None else "N/A"
+    _adj_txt = f"{adj_debt_ebitda_val:.1f}x" if adj_debt_ebitda_val is not None else "N/A"
+    _de_good = bool(de_ok_flag)
+    _adj_good = adj_debt_ebitda_val is not None and adj_debt_ebitda_val <= ADJ_DEBT_EBITDA_MAX_OK
+    if _de_good and _adj_good:
+        de_adj_cell = f"✅: {_de_txt} | {_adj_txt}"
+    elif (not _de_good) and (not _adj_good):
+        de_adj_cell = f"❌: {_de_txt} | {_adj_txt}"
+    else:
+        de_adj_cell = (
+            f"↔️ : {_de_txt} {'✅' if _de_good else '❌'} | {_adj_txt} {'✅' if _adj_good else '❌'}"
+        )
+
     clean_name_label = re.sub(r"#.*$", "", str(name or tk)).strip() or tk
     _link_q = f"?iswd_tk={quote_plus(str(tk))}&iswd_nm={quote_plus(clean_name_label)}"
     _sb_m_link = _SUGGESTED_BUY_RE.search(str(suggested_buy_cell or ""))
@@ -1899,7 +1920,7 @@ def fetch_watchlist_row_data(
         "Sektor": sector,
         "Stock Health": stock_health_summary,
         "Tier Watchlist": tier_label,
-        "Debt / Equity": de_cell,
+        DE_ADJ_COL: de_adj_cell,
         "Return on Equity (ROE)": roe_cell,
         "Price-to-Earnings (P/E) & PEG": pe_peg_cell,
         "Liquidity Ratios": liquidity_cell,
@@ -2977,7 +2998,7 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
         name = _unq_qr(name_raw.split("#", 1)[1]) if "#" in name_raw else tk
 
         ma_c = str(r.get("Moving Averages (Trend & Crossover)", ""))
-        de_c = str(r.get("Debt / Equity", ""))
+        de_c = str(r.get(DE_ADJ_COL, ""))
         roe_c = str(r.get("Return on Equity (ROE)", ""))
         pe_c = str(r.get("Price-to-Earnings (P/E) & PEG", ""))
         liq_c = str(r.get("Liquidity Ratios", ""))
@@ -2999,7 +3020,9 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
         hist_v = _qr_num(r"Hist\s*([+-]?[\d.]+)", macd_c)
         pe_v = _qr_num(r"P/E\s*([\d.]+)", pe_c)
         roe_v = _qr_num(r":\s*(-?[\d.]+)%", roe_c)
-        de_v = _qr_num(r":\s*(-?[\d.]+)x", de_c)
+        _m_de = re.search(r":\s*(-?[\d.]+)x[^|]*\|\s*(-?[\d.]+)x", de_c)
+        de_v = float(_m_de.group(1)) if _m_de else _qr_num(r":\s*(-?[\d.]+)x", de_c)
+        adj_v = float(_m_de.group(2)) if _m_de else None
         cr_v = _qr_num(r"CR\s*([\d.]+)", liq_c)
 
         m_sb = _SUGGESTED_BUY_RE.search(sb_c)
@@ -3067,7 +3090,8 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
             score += 1
 
         # ---- fundamentals
-        fund_ok = [_qr_ok(de_c), _qr_ok(roe_c), _qr_ok(pe_c), _qr_ok(liq_c)]
+        _lev_ok = (de_v is not None and de_v <= DE_MAX_OK) and (adj_v is None or adj_v <= ADJ_DEBT_EBITDA_MAX_OK)
+        fund_ok = [_lev_ok, _qr_ok(roe_c), _qr_ok(pe_c), _qr_ok(liq_c)]
         score += sum(1 for x in fund_ok if x) - sum(1 for x in fund_ok if not x) * 0.5
         if roe_v is not None and roe_v < 0:
             score -= 1.5
@@ -3129,6 +3153,10 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
             parts.append(f"{tag} fundamentals ({', '.join(val_bits)})")
         if roe_v is not None and roe_v < 0:
             parts.append("negative ROE")
+        if adj_v is not None and adj_v > ADJ_DEBT_EBITDA_MAX_OK:
+            parts.append(f"high leverage (Adj Debt/EBITDA {adj_v:.1f}x)")
+        elif adj_v is not None and adj_v <= 0:
+            parts.append("net cash balance sheet")
         if rvol is not None and rvol >= 1.0:
             parts.append(f"active volume ({rvol:.2f}x RVOL)")
         if rsi_v is not None and rsi_v > 70:
@@ -4342,7 +4370,7 @@ def _popup_add_my_trades(fig: go.Figure, pdf: pd.DataFrame, trades: list[dict], 
 # ---------------------------------------------------------------------------------------------
 _POPUP_TBL_MAP = [
     ("Moving Averages (Trend & Crossover)", "Moving Averages"),
-    ("Debt / Equity", "Debt / Equity"),
+    (DE_ADJ_COL, "D/E & Adj Debt/EBITDA"),
     ("Return on Equity (ROE)", "ROE"),
     ("Volume & VWAP (Institutional)", "Volume & VWAP"),
     ("Price-to-Earnings (P/E) & PEG", "P/E & PEG"),
@@ -5496,6 +5524,11 @@ document.getElementById("fs").onclick = function () {
     _TBL_SHORT = [s_n for _f_n, s_n in _POPUP_TBL_MAP]
     if "iswd_pop_tbl" not in st.session_state:
         st.session_state["iswd_pop_tbl"] = list(_TBL_SHORT)
+    st.session_state["iswd_pop_tbl"] = [
+        ("D/E & Adj Debt/EBITDA" if x_t == "Debt / Equity" else x_t)
+        for x_t in st.session_state["iswd_pop_tbl"]
+        if (x_t == "Debt / Equity" or x_t in _TBL_SHORT)
+    ]
     if "iswd_pop_ext" not in st.session_state:
         st.session_state["iswd_pop_ext"] = []
     if "iswd_pop_sb" not in st.session_state:
@@ -6062,7 +6095,7 @@ DEFAULT_LOCATION_FILTER = ["United States"]
 # Watchlist indicator columns, most important first -> least important last. Re-order / edit this list to change the table.
 WATCHLIST_INDICATOR_PRIORITY = [
     "Moving Averages (Trend & Crossover)",
-    "Debt / Equity",
+    DE_ADJ_COL,
     "Return on Equity (ROE)",
     "Volume & VWAP (Institutional)",
     "Price-to-Earnings (P/E) & PEG",
@@ -6277,7 +6310,7 @@ with tab_watchlist:
 
     if "watchlist_cache" not in st.session_state:
         st.session_state["watchlist_cache"] = {}
-    wl_cache_key = f"v19|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
+    wl_cache_key = f"v20|{selected_date}|{','.join([x['Ticker'] for x in target_items])}|{oi_use_chromium}"
 
     if run_wl_btn or wl_cache_key not in st.session_state["watchlist_cache"]:
         if run_wl_btn:
@@ -6415,7 +6448,7 @@ with tab_watchlist:
             if "Tier Watchlist" in df_to_style.columns:
                 styler = styler.map(_color_tier, subset=["Tier Watchlist"])
             for pf_col in [
-                "Debt / Equity",
+                DE_ADJ_COL,
                 "Return on Equity (ROE)",
                 "Price-to-Earnings (P/E) & PEG",
                 "Liquidity Ratios",
@@ -6542,6 +6575,11 @@ with tab_watchlist:
             "OpenInsider columns count the latest 100 insider filings (US SEC Form 4): Buy = purchase, Sell = sale, "
             "Change = option exercise / grant / tax / gift etc., Others = the rest. "
             f"ISWD columns show how many times and on which dates the holding changed, up to {selected_date}."
+        )
+        st.caption(
+            f"🧾 {DE_ADJ_COL}: first value = Debt/Equity (OK if ≤ {DE_MAX_OK:.1f}x), second value = Adjusted Net Debt / EBITDA "
+            f"(OK if ≤ {ADJ_DEBT_EBITDA_MAX_OK:.1f}x; net cash / negative also OK). "
+            "✅ green = both OK, ❌ red = both not OK, ↔️ orange = mixed (✅/❌ shown beside each value)."
         )
         wl_view = _apply_column_filters(
             wl_view,
@@ -6710,7 +6748,7 @@ with tab_watchlist:
                     st.dataframe(_qr_df, use_container_width=True, hide_index=True)
                 st.caption(
                     "Ranking uses each ticked stock's own table/chart data: trend (MA50/MA200 + crossover), distance to the "
-                    "suggested buy zone, ATR %, RSI, MACD, RVOL, VWAP, tier, and D/E, ROE, P/E and liquidity. "
+                    "suggested buy zone, ATR %, RSI, MACD, RVOL, VWAP, tier, and D/E, Adj. Debt/EBITDA, ROE, P/E and liquidity. "
                     "Higher score = cleaner setup right now. The Why Up / Down column shows the 1D / 5D price move plus the most "
                     "important recent Yahoo Finance headline (earnings, analyst, legal, M&A, etc.); a headline is the latest likely "
                     "catalyst, not a proven cause. It is a screening aid, not financial advice."
