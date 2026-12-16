@@ -4950,6 +4950,204 @@ document.getElementById("fs").onclick = function () {
             height=42,
         )
 
+    # ---- calculator box (under the Fullscreen / Screenshot / Copy buttons)
+    _POPUP_CALC_HTML = r"""
+<style>
+  html,body{margin:0;padding:0;background:transparent;overflow:hidden;font-family:'Segoe UI',Arial,sans-serif;}
+  *{box-sizing:border-box;}
+  .box{height:132px;padding:5px;border-radius:10px;border:1px solid #334155;
+       background:linear-gradient(160deg,#162033 0%,#0f172a 100%);
+       box-shadow:0 2px 10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.04);}
+  .disp{position:relative;height:34px;border-radius:6px;background:#0b1220;border:1px solid #263349;padding:1px 6px 1px 18px;}
+  #tg{position:absolute;left:2px;top:1px;width:14px;height:14px;line-height:12px;padding:0;border:0;background:transparent;
+      color:#64748b;font-size:10px;cursor:pointer;}
+  #tg:hover{color:#60a5fa;}
+  #ex{display:block;width:100%;height:16px;margin:0;padding:0;border:0;outline:0;background:transparent;
+      color:#e2e8f0;font:600 13px Consolas,'Courier New',monospace;text-align:right;}
+  #ex::placeholder{color:#475569;}
+  #rs{height:16px;line-height:16px;text-align:right;font:700 15px Consolas,'Courier New',monospace;color:#64748b;
+      white-space:nowrap;overflow:hidden;cursor:copy;}
+  #rs.ok{color:#4ade80;} #rs.err{color:#f87171;}
+  .pad{display:grid;grid-template-columns:repeat(6,1fr);grid-auto-rows:19px;gap:3px;margin-top:3px;}
+  .pad button{margin:0;padding:0;border-radius:5px;border:1px solid #334155;background:#1b2740;color:#e2e8f0;
+              font:600 12px 'Segoe UI',Arial,sans-serif;cursor:pointer;transition:background .12s,transform .05s;}
+  .pad button:hover{background:#27385a;}
+  .pad button:active{transform:scale(.94);}
+  .pad .op{color:#60a5fa;background:rgba(59,130,246,.14);border-color:rgba(59,130,246,.38);}
+  .pad .op:hover{background:rgba(59,130,246,.26);}
+  .pad .fn{color:#f87171;background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.34);}
+  .pad .fn:hover{background:rgba(239,68,68,.24);}
+  .pad .an{color:#c084fc;background:rgba(168,85,247,.13);border-color:rgba(168,85,247,.36);}
+  .pad .an:hover{background:rgba(168,85,247,.25);}
+  .pad .eq{grid-column:span 2;color:#052e16;font-weight:800;border-color:#16a34a;
+           background:linear-gradient(180deg,#4ade80,#22c55e);}
+  .pad .eq:hover{background:linear-gradient(180deg,#86efac,#4ade80);}
+</style>
+<div class="box" id="box">
+  <div class="disp">
+    <button id="tg" title="Collapse / expand keypad">&#9662;</button>
+    <input id="ex" type="text" placeholder="0" autocomplete="off" spellcheck="false" title="Type here too - Enter = equals, Esc = clear">
+    <div id="rs" title="Click to copy result"></div>
+  </div>
+  <div class="pad" id="pad">
+    <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+    <button class="op" data-k="&divide;">&divide;</button><button class="op" data-k="(">(</button><button class="op" data-k=")">)</button>
+    <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+    <button class="op" data-k="&times;">&times;</button><button class="op" data-k="%">%</button><button class="fn" data-k="BS">&#9003;</button>
+    <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+    <button class="op" data-k="&minus;">&minus;</button><button class="op" data-k="^">^</button><button class="fn" data-k="C">C</button>
+    <button data-k="0">0</button><button data-k=".">.</button><button class="an" data-k="Ans">Ans</button>
+    <button class="op" data-k="+">+</button><button class="eq" data-k="=">=</button>
+  </div>
+</div>
+<script>
+(function () {
+  var ex = document.getElementById("ex"), rs = document.getElementById("rs"), pad = document.getElementById("pad");
+  var ans = 0, done = false, open = true;
+
+  function fmtRaw(v) { return String(parseFloat(Number(v).toPrecision(12))); }
+  function fmt(v) {
+    var n = parseFloat(Number(v).toPrecision(12));
+    return n.toLocaleString("en-US", { maximumFractionDigits: 10 });
+  }
+
+  // small safe parser (no eval): + - * / ^ % ( ) and unary minus.  "200 + 10%" = 220 (like a pocket calculator)
+  function evalExpr(src) {
+    var s = String(src).replace(/ans/gi, "(" + fmtRaw(ans) + ")")
+      .replace(/[\u00d7xX]/g, "*").replace(/[\u00f7:]/g, "/").replace(/[\u2212\u2013]/g, "-")
+      .replace(/,/g, "").replace(/\s+/g, "");
+    if (!s) { throw 0; }
+    var open_n = (s.match(/\(/g) || []).length, close_n = (s.match(/\)/g) || []).length;
+    for (var q = close_n; q < open_n; q++) { s += ")"; }
+    var t = s.match(/(\d+\.?\d*|\.\d+)(e[+-]?\d+)?|[-+*\/^()%]/gi);
+    if (!t || t.join("") !== s) { throw 0; }
+    var i = 0;
+    function peek() { return t[i]; }
+    function expr() {
+      var v = term().v;
+      while (peek() === "+" || peek() === "-") {
+        var op = t[i++], r = term(), b = r.p ? v * r.v : r.v;
+        v = (op === "+") ? v + b : v - b;
+      }
+      return v;
+    }
+    function term() {
+      var u = unary(), v = u.v, p = u.p;
+      while (peek() === "*" || peek() === "/") {
+        var op = t[i++], w = unary();
+        v = (op === "*") ? v * w.v : v / w.v; p = false;
+      }
+      return { v: v, p: p };
+    }
+    function unary() {
+      if (peek() === "-") { i++; var u = unary(); return { v: -u.v, p: u.p }; }
+      if (peek() === "+") { i++; return unary(); }
+      return power();
+    }
+    function power() {
+      var b = postfix();
+      if (peek() === "^") { i++; var e = unary(); return { v: Math.pow(b.v, e.v), p: false }; }
+      return b;
+    }
+    function postfix() {
+      var v = primary(), p = false;
+      while (peek() === "%") { i++; v = v / 100; p = true; }
+      return { v: v, p: p };
+    }
+    function primary() {
+      var x = t[i++];
+      if (x === undefined) { throw 0; }
+      if (x === "(") { var v = expr(); if (t[i++] !== ")") { throw 0; } return v; }
+      var n = parseFloat(x);
+      if (isNaN(n)) { throw 0; }
+      return n;
+    }
+    var out = expr();
+    if (i !== t.length || !isFinite(out)) { throw 0; }
+    return out;
+  }
+
+  function isOp(k) { return "+-*/^%\u00d7\u00f7\u2212".indexOf(k) >= 0; }
+  function setRes(txt, cls) { rs.textContent = txt; rs.className = cls || ""; }
+
+  function preview() {
+    var v = ex.value;
+    if (!v || /^[\s\d.,]*$/.test(v)) { setRes(""); return; }
+    try { setRes("= " + fmt(evalExpr(v))); } catch (e) { setRes(""); }
+  }
+  function equals() {
+    if (!ex.value.trim()) { return; }
+    try { ans = evalExpr(ex.value); done = true; setRes("= " + fmt(ans), "ok"); }
+    catch (e) { setRes("Error", "err"); }
+  }
+  function clearAll() { ex.value = ""; done = false; setRes(""); ex.focus(); }
+
+  function insert(k) {
+    if (done) { ex.value = isOp(k.charAt(0)) && k !== "Ans" ? fmtRaw(ans) : ""; done = false; ex.setSelectionRange(ex.value.length, ex.value.length); }
+    ex.focus();
+    var a = ex.selectionStart == null ? ex.value.length : ex.selectionStart;
+    var b = ex.selectionEnd == null ? a : ex.selectionEnd;
+    ex.value = ex.value.slice(0, a) + k + ex.value.slice(b);
+    ex.setSelectionRange(a + k.length, a + k.length);
+    preview();
+  }
+  function backspace() {
+    if (done) { clearAll(); return; }
+    ex.focus();
+    var a = ex.selectionStart, b = ex.selectionEnd;
+    if (a === b && a > 0) { ex.value = ex.value.slice(0, a - 1) + ex.value.slice(b); ex.setSelectionRange(a - 1, a - 1); }
+    else if (a !== b) { ex.value = ex.value.slice(0, a) + ex.value.slice(b); ex.setSelectionRange(a, a); }
+    preview();
+  }
+
+  pad.addEventListener("mousedown", function (e) { e.preventDefault(); });
+  pad.addEventListener("click", function (e) {
+    var b = e.target.closest("button"); if (!b) { return; }
+    var k = b.getAttribute("data-k");
+    if (k === "C") { clearAll(); }
+    else if (k === "BS") { backspace(); }
+    else if (k === "=") { equals(); }
+    else { insert(k); }
+  });
+
+  ex.addEventListener("keydown", function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) { return; }
+    if (e.key === "Enter") { e.preventDefault(); equals(); return; }
+    if (e.key === "Escape") { e.preventDefault(); clearAll(); return; }
+    if (e.key.length === 1) {
+      if (!/[0-9.+\-*\/^()%xX:,]/.test(e.key)) { e.preventDefault(); return; }
+      if (done) {
+        ex.value = isOp(e.key) ? fmtRaw(ans) : "";
+        done = false; ex.setSelectionRange(ex.value.length, ex.value.length);
+      }
+    } else if (done && (e.key === "Backspace" || e.key === "Delete")) { e.preventDefault(); clearAll(); }
+  });
+  ex.addEventListener("input", function () {
+    ex.value = ex.value.replace(/[^0-9a-zA-Z.+\-*\/^()%\u00d7\u00f7\u2212:, ]/g, "");
+    done = false; preview();
+  });
+
+  rs.addEventListener("click", function () {
+    if (rs.className !== "ok") { return; }
+    var txt = fmtRaw(ans);
+    try { navigator.clipboard.writeText(txt); }
+    catch (e) { try { var t = document.createElement("textarea"); t.value = txt; document.body.appendChild(t); t.select(); document.execCommand("copy"); document.body.removeChild(t); } catch (e2) {} }
+    var old = rs.textContent; rs.textContent = "copied \u2713"; setTimeout(function () { rs.textContent = old; }, 900);
+  });
+
+  document.getElementById("tg").onclick = function () {
+    open = !open;
+    pad.style.display = open ? "grid" : "none";
+    document.getElementById("box").style.height = open ? "132px" : "45px";
+    this.innerHTML = open ? "&#9662;" : "&#9652;";
+    try { window.frameElement.style.height = (open ? 134 : 47) + "px"; } catch (e) {}
+  };
+})();
+</script>
+"""
+    with _hdr_r:
+        _cmp_popup.html(_POPUP_CALC_HTML, height=134, scrolling=False)
+
     # ---- element buttons: the 11 watchlist-table elements + 10 extra indicators (click = show / hide on the chart)
     _TBL_SHORT = [s_n for _f_n, s_n in _POPUP_TBL_MAP]
     if "iswd_pop_tbl" not in st.session_state:
