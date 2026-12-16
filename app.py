@@ -3364,6 +3364,43 @@ document.getElementById("hl").onclick = function (e) {{
     )
 
 
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def _load_us_stock_symbols() -> dict:
+    """{symbol: company name} for every NASDAQ / NYSE / NYSE American / Cboe-listed US security
+    (official NASDAQ Trader symbol directory). Raises if nothing could be downloaded, so a failure is not cached."""
+    out_u: dict = {}
+    for url_u in (
+        "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
+        "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt",
+    ):
+        try:
+            txt_u = requests.get(url_u, headers={"User-Agent": "Mozilla/5.0"}, timeout=15).text
+        except Exception:
+            continue
+        lines_u = [ln_u for ln_u in txt_u.splitlines() if ln_u.strip()]
+        if not lines_u:
+            continue
+        hdr_u = lines_u[0].split("|")
+        sym_i = 0
+        nm_i = hdr_u.index("Security Name") if "Security Name" in hdr_u else 1
+        test_i = hdr_u.index("Test Issue") if "Test Issue" in hdr_u else None
+        for ln_u in lines_u[1:]:
+            if ln_u.startswith("File Creation Time"):
+                continue
+            f_u = ln_u.split("|")
+            if len(f_u) <= nm_i:
+                continue
+            if test_i is not None and len(f_u) > test_i and f_u[test_i].strip().upper() == "Y":
+                continue
+            sym_u = f_u[sym_i].strip().upper()
+            if not sym_u or "$" in sym_u:
+                continue
+            out_u[sym_u.replace(".", "-")] = f_u[nm_i].strip()
+    if not out_u:
+        raise RuntimeError("US symbol list unavailable")
+    return out_u
+
+
 def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | None = None) -> None:
     """'My Watchlists / holding' style dashboard: summary, add position, Holdings + Transactions tabs."""
     msg_h = st.session_state.pop("_hold_msg", None)
@@ -3410,7 +3447,19 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
         with st.form("hold_add_form", clear_on_submit=True):
             a1, a2, a3 = st.columns([1.4, 1.4, 0.8])
             with a1:
-                sym_pick = st.selectbox("Symbol (from watchlist)", ["—"] + list(watch_syms), key="hold_sym_pick")
+                try:
+                    _us_all = _load_us_stock_symbols()
+                except Exception:
+                    _us_all = {}
+                _pick_opts = ["—"] + list(watch_syms) + [t_u for t_u in sorted(_us_all) if t_u not in set(watch_syms)]
+                sym_pick = st.selectbox(
+                    "Symbol (watchlist first, then all US stocks — type to search)",
+                    _pick_opts,
+                    key="hold_sym_pick",
+                    format_func=lambda t_f: t_f if t_f == "—" else (
+                        f"{t_f} — {name_map.get(t_f) or _us_all.get(t_f, '')}".rstrip(" —")
+                    ),
+                )
             with a2:
                 sym_txt = st.text_input("…or type a symbol (e.g. AAPL)", key="hold_sym_txt")
             with a3:
@@ -3434,7 +3483,7 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
             else:
                 txs.append({
                     "date": str(dt_in), "symbol": sym_new, "side": side_in, "shares": float(sh_in),
-                    "price": float(px_in), "name": name_map.get(sym_new, ""),
+                    "price": float(px_in), "name": name_map.get(sym_new, "") or _us_all.get(sym_new, ""),
                 })
                 if _save_holdings(txs):
                     st.session_state["_hold_msg"] = f"Saved: {side_in} {sh_in:,.4g} {sym_new} @ {px_in:,.2f}"
