@@ -3401,12 +3401,32 @@ def _load_us_stock_symbols() -> dict:
     return out_u
 
 
+def _hold_clean_name(raw: str) -> str:
+    """Same look as the watchlist names: UPPER CASE, no commas/dots, no 'Common Stock' style suffix, CORP / INC / LTD / CO."""
+    n_c = str(raw or "").upper().replace(",", " ").replace(".", " ")
+    n_c = re.sub(
+        r"\s*[-–]\s*(CLASS [A-Z]\s+)?(COMMON STOCK|COMMON SHARES|ORDINARY SHARES|AMERICAN DEPOSITARY SHARES|ADS)\b.*$", "", n_c
+    )
+    n_c = re.sub(r"\s+(CLASS [A-Z]\s+)?(COMMON STOCK|COMMON SHARES|ORDINARY SHARES)\b.*$", "", n_c)
+    n_c = re.sub(r"\s+", " ", n_c).strip()
+    short_c = {"CORPORATION": "CORP", "INCORPORATED": "INC", "LIMITED": "LTD", "COMPANY": "CO"}
+    parts_c = n_c.split(" ")
+    if parts_c and parts_c[-1] in short_c:
+        parts_c[-1] = short_c[parts_c[-1]]
+    return " ".join(parts_c).strip() or str(raw or "")
+
+
 def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | None = None) -> None:
     """'My Watchlists / holding' style dashboard: summary, add position, Holdings + Transactions tabs."""
     msg_h = st.session_state.pop("_hold_msg", None)
     txs = _load_holdings()
     pos, _ann = _hold_replay(txs)
     rows_h: list[dict] = []
+    first_buy_h: dict = {}
+    for t_fb in txs:
+        if t_fb.get("side") == "BUY" and t_fb.get("date"):
+            if t_fb["symbol"] not in first_buy_h or str(t_fb["date"]) < first_buy_h[t_fb["symbol"]]:
+                first_buy_h[t_fb["symbol"]] = str(t_fb["date"])
     mv_tot = cost_tot = day_tot = prev_tot = real_tot = 0.0
     for sym_h, p_h in sorted(pos.items()):
         real_tot += p_h["realized"]
@@ -3425,11 +3445,13 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
         day_tot += day_h
         prev_tot += (prev_h * sh_h) if prev_h else mv_h
         rows_h.append({
-            "Name": p_h.get("name") or name_map.get(sym_h) or sym_h, "Symbol": sym_h, "Type": "BUY",
+            "Name": _hold_clean_name(name_map.get(sym_h) or p_h.get("name") or sym_h), "Symbol": sym_h, "Type": "BUY",
+            "Entry Date": first_buy_h.get(sym_h, ""),
             "Amount": sh_h, "Avg Price": p_h["avg"], "Current Price": px_h, "Market Value": mv_h,
             "Daily P/L": day_h, "Net P/L %": (mv_h - cost_h) / cost_h * 100.0 if cost_h else 0.0,
             "Net P/L": mv_h - cost_h,
         })
+    rows_h.sort(key=lambda r_s: (-r_s["Net P/L"], -r_s["Market Value"]))   # most profit / biggest value on top
     open_pl = mv_tot - cost_tot
     open_pct = (open_pl / cost_tot * 100.0) if cost_tot else 0.0
     day_pct = (day_tot / prev_tot * 100.0) if prev_tot else 0.0
@@ -3483,7 +3505,7 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
             else:
                 txs.append({
                     "date": str(dt_in), "symbol": sym_new, "side": side_in, "shares": float(sh_in),
-                    "price": float(px_in), "name": name_map.get(sym_new, "") or _us_all.get(sym_new, ""),
+                    "price": float(px_in), "name": name_map.get(sym_new, "") or _hold_clean_name(_us_all.get(sym_new, "")),
                 })
                 if _save_holdings(txs):
                     st.session_state["_hold_msg"] = f"Saved: {side_in} {sh_in:,.4g} {sym_new} @ {px_in:,.2f}"
@@ -3496,44 +3518,69 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
             if not rows_h:
                 st.caption("No position yet — add your first BUY above. Charts show your buy remarks once a position exists.")
             else:
-                _hw = [2.3, 0.9, 0.7, 0.9, 1.0, 1.1, 1.2, 1.0, 1.0, 1.0, 1.0]
-                _hh = ["Name", "Symbol", "Type", "Amount", "Avg Price", "Current Price", "Market Value",
-                       "Daily P/L", "Net P/L %", "Net P/L", "Delete"]
-                for c_hd, t_hd in zip(st.columns(_hw), _hh):
-                    c_hd.markdown(f"**{t_hd}**")
-
-                def _pl_html(txt: str, val: float) -> str:
-                    col_pl = "#16a34a" if val > 0 else ("#dc2626" if val < 0 else "#cbd5e1")
-                    return f"<span style='color:{col_pl};font-weight:700'>{txt}</span>"
-
+                st.caption("Click a column header to sort (like the other tables). Default order: highest Net P/L, then Market Value.")
+                _hold_links: list[str] = []
                 for row_x in rows_h:
+                    _qs_h = f"?iswd_tk={quote_plus(row_x['Symbol'])}&iswd_nm={quote_plus(str(row_x['Name']))}"
+                    _mm_h = _SUGGESTED_BUY_RE.search(str((sb_map or {}).get(row_x["Symbol"], "") or ""))
+                    if _mm_h:
+                        _qs_h += (
+                            f"&iswd_buy={_mm_h.group(1).replace(',', '')}&iswd_lo={_mm_h.group(3).replace(',', '')}"
+                            f"&iswd_hi={_mm_h.group(4).replace(',', '')}&iswd_sl={_mm_h.group(5).replace(',', '')}"
+                        )
+                    _hold_links.append(f"{INVESTING_CHART_URL}{_qs_h}#{quote(str(row_x['Name']), safe='')}")
+                hold_df = pd.DataFrame(rows_h)
+                hold_df["Name"] = _hold_links
+                hold_df["Entry Date"] = pd.to_datetime(hold_df["Entry Date"], errors="coerce")
+                hold_df = hold_df[["Name", "Symbol", "Type", "Entry Date", "Amount", "Avg Price", "Current Price",
+                                   "Market Value", "Daily P/L", "Net P/L %", "Net P/L"]]
+
+                def _pl_color(v_pl):
                     try:
-                        cols_x = st.columns(_hw, vertical_alignment="center")
-                    except TypeError:
-                        cols_x = st.columns(_hw)
-                    sym_x = row_x["Symbol"]
-                    with cols_x[0]:
-                        _hold_chart_link(sym_x, str(row_x["Name"]), (sb_map or {}).get(sym_x, ""))
-                    cols_x[1].markdown(sym_x)
-                    cols_x[2].markdown(row_x["Type"])
-                    amt_x = row_x["Amount"]
-                    cols_x[3].markdown(f"{amt_x:,.0f}" if abs(amt_x - round(amt_x)) < 1e-9 else f"{amt_x:,.4f}")
-                    cols_x[4].markdown(f"{row_x['Avg Price']:,.2f}")
-                    cols_x[5].markdown(f"{row_x['Current Price']:,.2f}")
-                    cols_x[6].markdown(f"${row_x['Market Value']:,.0f}")
-                    cols_x[7].markdown(_pl_html(f"${row_x['Daily P/L']:,.0f}", row_x["Daily P/L"]), unsafe_allow_html=True)
-                    cols_x[8].markdown(_pl_html(f"{row_x['Net P/L %']:+.2f}%", row_x["Net P/L %"]), unsafe_allow_html=True)
-                    cols_x[9].markdown(_pl_html(f"${row_x['Net P/L']:+,.0f}", row_x["Net P/L"]), unsafe_allow_html=True)
-                    with cols_x[10]:
-                        if st.button("🗑️ Delete", key=f"hold_del_{sym_x}", help=f"Delete the {sym_x} holding (all its transactions)"):
-                            kept_txs = [t_d for t_d in txs if t_d["symbol"] != sym_x]
-                            if _save_holdings(kept_txs):
-                                st.session_state["_hold_msg"] = (
-                                    f"Deleted holding {sym_x} ({len(txs) - len(kept_txs)} transaction(s) removed)."
-                                )
-                                _hold_rerun()
-                            else:
-                                st.error("Could not save the holdings file (data/holdings.json).")
+                        v_f = float(v_pl)
+                    except Exception:
+                        return ""
+                    col_pl = "#16a34a" if v_f > 0 else ("#dc2626" if v_f < 0 else "#cbd5e1")
+                    return f"color: {col_pl}; font-weight: 700;"
+
+                hold_sty = hold_df.style.format({
+                    "Entry Date": lambda v_d: "" if pd.isna(v_d) else v_d.strftime("%Y-%m-%d"),
+                    "Amount": lambda v_a: f"{v_a:,.0f}" if abs(v_a - round(v_a)) < 1e-9 else f"{v_a:,.4f}",
+                    "Avg Price": "{:,.2f}",
+                    "Current Price": "{:,.2f}",
+                    "Market Value": "${:,.0f}",
+                    "Daily P/L": "${:,.0f}",
+                    "Net P/L %": "{:+.2f}%",
+                    "Net P/L": "${:+,.0f}",
+                })
+                _sty_fn = hold_sty.map if hasattr(hold_sty, "map") else hold_sty.applymap
+                hold_sty = _sty_fn(_pl_color, subset=["Daily P/L", "Net P/L %", "Net P/L"])
+                hold_cfg = {"Name": st.column_config.LinkColumn("Name", display_text=r"#(.+)$")}
+                _hold_h = min(620, 38 * (len(hold_df) + 1) + 3)
+                try:
+                    st.dataframe(hold_sty, use_container_width=True, hide_index=True, height=_hold_h, column_config=hold_cfg)
+                except TypeError:
+                    st.dataframe(hold_sty, width="stretch", hide_index=True, height=_hold_h, column_config=hold_cfg)
+
+                d_c1, d_c2 = st.columns([3, 1])
+                with d_c1:
+                    sym_del = st.selectbox(
+                        "Delete a holding (all its transactions)",
+                        [r_d["Symbol"] for r_d in rows_h],
+                        key="hold_del_sel",
+                        format_func=lambda t_d: f"{t_d} — {next((r_n['Name'] for r_n in rows_h if r_n['Symbol'] == t_d), '')}",
+                    )
+                with d_c2:
+                    st.write("")
+                    if st.button("🗑️ Delete", key="hold_del_btn", use_container_width=True):
+                        kept_txs = [t_d for t_d in txs if t_d["symbol"] != sym_del]
+                        if _save_holdings(kept_txs):
+                            st.session_state["_hold_msg"] = (
+                                f"Deleted holding {sym_del} ({len(txs) - len(kept_txs)} transaction(s) removed)."
+                            )
+                            _hold_rerun()
+                        else:
+                            st.error("Could not save the holdings file (data/holdings.json).")
             if st.button("🔄 Refresh prices", key="hold_refresh"):
                 _hold_quote.clear()
                 _hold_rerun()
