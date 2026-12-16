@@ -6474,6 +6474,7 @@ with tab_watchlist:
 
         if wl_edited is not None and hasattr(wl_edited, "data") and not hasattr(wl_edited, "columns"):
             wl_edited = wl_edited.data
+        _qr_unticked: set[str] = set()
         if wl_edited is not None and hasattr(wl_edited, "columns") and WATCH_COL in wl_edited.columns:
             watch_changed = False
             flags_w = dict(
@@ -6489,9 +6490,12 @@ with tab_watchlist:
                 elif (not is_on) and tk_flag in watched_set:
                     watched_set.discard(tk_flag)
                     watch_changed = True
+            _qr_unticked = {tk_u for tk_u, on_u in flags_w.items() if not on_u}
             if watch_changed:
                 st.session_state["watchlist_checked"] = watched_set
                 _save_watchlist_checked(watched_set)
+                # re-run right away so the Quick Ranking (and the ⭐ count) match the new ticks immediately
+                st.rerun()
 
         # ---- Chart links: open Investing.com live charts in a full-screen sized window
         try:
@@ -6568,7 +6572,7 @@ with tab_watchlist:
         # ---- Quick Ranking Across All ⭐ Charts You Checked
         st.markdown("**🏆 Quick Ranking Across All ⭐ Charts You Checked**")
         try:
-            _qr_df = _build_watch_ranking(wl_df, set(watched_set))
+            _qr_df = _build_watch_ranking(wl_df, set(watched_set) - _qr_unticked)
             if _qr_df.empty:
                 st.info("Tick ⭐ Watch on one or more stocks in the table above to see the Quick Ranking.")
             else:
