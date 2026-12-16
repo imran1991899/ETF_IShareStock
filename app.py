@@ -3056,10 +3056,19 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
         reason = ", ".join(parts[:6])
         reason = reason[0].upper() + reason[1:] + "."
 
+        # chart link: same URL pattern as the 'Nama Syarikat' column (opens the full-window chart)
+        _qs = f"?iswd_tk={quote_plus(tk)}&iswd_nm={quote_plus(name)}"
+        if m_sb:
+            _qs += (
+                f"&iswd_buy={m_sb.group(1).replace(',', '')}&iswd_lo={m_sb.group(3).replace(',', '')}"
+                f"&iswd_hi={m_sb.group(4).replace(',', '')}&iswd_sl={m_sb.group(5).replace(',', '')}"
+            )
+        company_link = f"{INVESTING_CHART_URL}{_qs}#{quote_plus(name)}"
+
         rows.append(
             {
                 "Ticker": tk,
-                "Company": name,
+                "Company": company_link,
                 "Score": round(score, 1),
                 "Preferred": style,
                 "Price": f"${price:,.2f}" if price > 0 else "N/A",
@@ -6565,6 +6574,7 @@ with tab_watchlist:
             else:
                 _qr_cfg = {
                     "Rank": st.column_config.NumberColumn("Rank", format="%d", width="small"),
+                    "Company": st.column_config.LinkColumn("Company", display_text=r"#(.+)$"),
                     "Score": st.column_config.NumberColumn("Score", format="%.1f", width="small"),
                     "Preferred": st.column_config.TextColumn("Preferred (Short Swing | Long Trade | Short & Long)", width="medium"),
                     "Reason": st.column_config.TextColumn("Reason", width="large"),
