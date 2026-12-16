@@ -5048,6 +5048,38 @@ _POPUP_PATTERN_JS = r"""
 """
 
 
+@st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
+def _investing_chart_url_for(ticker: str) -> str:
+    """Investing.com chart page of the SAME stock as the popup chart (looked up by ticker).
+    Falls back to the Investing.com search page for that ticker if the exact page can't be resolved."""
+    tk_i = str(ticker or "").strip().upper()
+    fallback = f"https://www.investing.com/search/?q={quote_plus(tk_i)}"
+    if not tk_i:
+        return INVESTING_CHART_URL
+    try:
+        r_i = requests.get(
+            "https://api.investing.com/api/search/v2/search",
+            params={"q": tk_i},
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json", "domain-id": "www"},
+            timeout=8,
+        )
+        quotes_i = (r_i.json() or {}).get("quotes") or []
+        norm_i = lambda v_i: re.sub(r"[^A-Z0-9]", "", str(v_i or "").upper())
+        best_i = None
+        for q_i in quotes_i:
+            u_i = str(q_i.get("url") or "")
+            if not u_i.startswith(("/equities/", "/etfs/")):
+                continue
+            if norm_i(q_i.get("symbol")) == norm_i(tk_i):
+                best_i = u_i
+                break
+        if best_i:
+            return "https://www.investing.com" + best_i.split("?")[0].rstrip("/") + "-chart"
+    except Exception:
+        pass
+    return fallback
+
+
 _popup_tk = st.query_params.get("iswd_chart")
 if _popup_tk:
     import streamlit.components.v1 as _cmp_popup
@@ -5056,7 +5088,7 @@ if _popup_tk:
     _popup_tk = str(_popup_tk).strip().upper()
     _popup_nm = str(st.query_params.get("iswd_nm") or _popup_tk)
     _lv = {k: _qp_float(f"iswd_{k}") for k in ("buy", "lo", "hi", "sl")}
-    _hdr_l, _hdr_m, _hdr_r = st.columns([4.4, 3.4, 2.2])
+    _hdr_l, _hdr_m, _hdr_r = st.columns([4.0, 3.4, 2.6])
     _tf_keys = list(_POPUP_TF.keys())
     with _hdr_m:
         _tf_sel = st.radio(
@@ -5176,12 +5208,25 @@ if _popup_tk:
             )
         except Exception:
             _shot_l1, _shot_l2 = str(_popup_tk), ""
+        try:
+            import html as _html_mod
+            _inv_url = _investing_chart_url_for(_popup_tk)
+            _inv_btn_html = (
+                f'<a id="inv" href="{_html_mod.escape(_inv_url, quote=True)}" target="_blank" rel="noopener noreferrer" '
+                f'title="Open {_html_mod.escape(_popup_tk)} on Investing.com in a new tab" '
+                'style="display:inline-block;padding:6px 10px;border-radius:6px;border:1px solid #475569;'
+                'background:#1e293b;color:#e2e8f0;text-decoration:none;font:600 13px Arial;margin-left:4px;">'
+                '🌐 Investing.com</a>'
+            )
+        except Exception:
+            _inv_btn_html = ""
         _cmp_popup.html(
             "<script>window.__ISWD_SHOT=" + json.dumps({"l1": _shot_l1, "l2": _shot_l2}) + ";</script>" +
             """
 <button id="fs" style="padding:6px 14px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;">🖥️ Fullscreen</button>
 <button id="shot" title="Save chart as PNG" style="padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;margin-left:4px;">📸</button>
 <button id="cpy" title="Copy chart image to clipboard (paste anywhere)" style="padding:6px 10px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;cursor:pointer;font:600 13px Arial;margin-left:4px;">📋 Copy</button>
+""" + _inv_btn_html + """
 <span id="hint" style="color:#94a3b8;font:11px Arial;margin-left:6px;white-space:nowrap;"></span>
 <script>
 (function () {
