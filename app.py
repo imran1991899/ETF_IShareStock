@@ -2861,6 +2861,221 @@ def _save_watchlist_checked(tickers: set[str]) -> None:
 HOLDINGS_FILE = os.path.join("data", "holdings.json")
 
 
+# ---------------------------------------------------------------------------------------------
+# Quick Ranking across all ⭐ ticked charts (built only from each stock's own table cells)
+# ---------------------------------------------------------------------------------------------
+def _qr_num(pattern: str, text: str) -> float | None:
+    m = re.search(pattern, str(text or ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(1).replace(",", ""))
+    except Exception:
+        return None
+
+
+def _qr_ok(cell) -> bool:
+    return str(cell or "").strip().startswith("✅")
+
+
+def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
+    """Rank ticked stocks. Every score point / reason comes from that stock's own indicator cells."""
+    from urllib.parse import unquote_plus as _unq_qr
+
+    rows: list[dict] = []
+    if src is None or src.empty or "Ticker" not in src.columns:
+        return pd.DataFrame()
+    for _, r in src.iterrows():
+        tk = str(r.get("Ticker", "")).strip().upper()
+        if tk not in tickers:
+            continue
+
+        name_raw = str(r.get("Nama Syarikat", "") or "")
+        name = _unq_qr(name_raw.split("#", 1)[1]) if "#" in name_raw else tk
+
+        ma_c = str(r.get("Moving Averages (Trend & Crossover)", ""))
+        de_c = str(r.get("Debt / Equity", ""))
+        roe_c = str(r.get("Return on Equity (ROE)", ""))
+        pe_c = str(r.get("Price-to-Earnings (P/E) & PEG", ""))
+        liq_c = str(r.get("Liquidity Ratios", ""))
+        macd_c = str(r.get("MACD (12,26,9)", ""))
+        rsi_c = str(r.get("RSI (14)", ""))
+        rv_c = str(r.get("Relative Volume (RVOL)", ""))
+        atr_c = str(r.get("ATR (14)", ""))
+        vw_c = str(r.get("Volume & VWAP (Institutional)", ""))
+        sb_c = str(r.get(SUGGESTED_BUY_COL, ""))
+        tier = str(r.get("Tier Watchlist", ""))
+
+        price = _safe_float(r.get("_calc_price")) or 0.0
+        if price <= 0:
+            price = _qr_num(r"USD\s*([\d,]+(?:\.\d+)?)", r.get("Harga Semasa / Indikator", "")) or 0.0
+
+        atr_pct = _qr_num(r"\(([\d.]+)%\s*harga\)", atr_c)
+        rvol = _qr_num(r"([\d.]+)x\s*\(", rv_c)
+        rsi_v = _qr_num(r":\s*([\d.]+)\s*\(", rsi_c)
+        hist_v = _qr_num(r"Hist\s*([+-]?[\d.]+)", macd_c)
+        pe_v = _qr_num(r"P/E\s*([\d.]+)", pe_c)
+        roe_v = _qr_num(r":\s*(-?[\d.]+)%", roe_c)
+        de_v = _qr_num(r":\s*(-?[\d.]+)x", de_c)
+        cr_v = _qr_num(r"CR\s*([\d.]+)", liq_c)
+
+        m_sb = _SUGGESTED_BUY_RE.search(sb_c)
+        buy = zlo = zhi = sl = None
+        if m_sb:
+            buy = float(m_sb.group(1).replace(",", ""))
+            zlo = float(m_sb.group(3).replace(",", ""))
+            zhi = float(m_sb.group(4).replace(",", ""))
+            sl = float(m_sb.group(5).replace(",", ""))
+        gap_pct = ((price - buy) / price * 100.0) if (buy and price > 0) else None
+        in_zone = bool(zlo is not None and zhi is not None and price > 0 and zlo <= price <= zhi * 1.005)
+
+        # ---- trend (from the Moving Averages cell)
+        if "Uptrend" in ma_c:
+            trend, t_pts = "uptrend", 3
+        elif "Pullback" in ma_c:
+            trend, t_pts = "pullback", 2
+        elif "Downtrend" in ma_c:
+            trend, t_pts = "downtrend", -3
+        else:
+            trend, t_pts = "sideways", 0
+        cross_pts = 1 if "Golden Cross" in ma_c else (-2 if "Death Cross" in ma_c else 0)
+
+        score = float(t_pts + cross_pts)
+        if "1A" in tier:
+            score += 3
+        elif "1B" in tier:
+            score += 2
+        elif "Tier 2" in tier:
+            score += 1
+        elif "PANGKAH" in tier:
+            score -= 3
+
+        # ---- distance to the suggested buy zone
+        if buy is None:
+            score -= 1
+        elif in_zone or (gap_pct is not None and gap_pct <= 0):
+            score += 3
+        elif gap_pct <= 3:
+            score += 2
+        elif gap_pct <= 8:
+            score += 1
+        elif gap_pct > 15:
+            score -= 2
+
+        # ---- volatility
+        if atr_pct is not None:
+            if atr_pct < 3:
+                score += 2
+            elif atr_pct <= 5:
+                score += 1
+            elif atr_pct > 7:
+                score -= 2
+
+        # ---- momentum / volume confirmation
+        if rsi_v is not None:
+            if 40 <= rsi_v <= 65:
+                score += 1
+            elif rsi_v > 70:
+                score -= 1
+        score += 1 if (hist_v is not None and hist_v > 0) else -1
+        if rvol is not None and rvol >= 1.0:
+            score += 1
+        if _qr_ok(vw_c):
+            score += 1
+
+        # ---- fundamentals
+        fund_ok = [_qr_ok(de_c), _qr_ok(roe_c), _qr_ok(pe_c), _qr_ok(liq_c)]
+        score += sum(1 for x in fund_ok if x) - sum(1 for x in fund_ok if not x) * 0.5
+        if roe_v is not None and roe_v < 0:
+            score -= 1.5
+
+        # ---- preferred style
+        fund_pts = sum(1 for x in fund_ok if x)
+        long_ok = fund_pts >= 3 and trend in ("uptrend", "pullback") and (atr_pct is None or atr_pct <= 6.0)
+        near_buy = in_zone or (gap_pct is not None and gap_pct <= 8)
+        swing_ok = (atr_pct is not None and atr_pct >= 2.5) and near_buy and trend != "downtrend"
+        if long_ok and swing_ok:
+            style = "Short & Long"
+        elif long_ok:
+            style = "Long Trade"
+        elif swing_ok:
+            style = "Short Swing"
+        elif fund_pts >= 2 and trend != "downtrend":
+            style = "Long Trade"
+        else:
+            style = "Short Swing"
+
+        # ---- reason text (each phrase is taken from that stock's own chart / table data)
+        parts: list[str] = []
+        if trend == "uptrend":
+            parts.append("clean uptrend (price > MA50 > MA200)")
+        elif trend == "pullback":
+            parts.append("pullback still above SMA 200")
+        elif trend == "downtrend":
+            parts.append("still in a broader downtrend (below MA50/MA200)")
+        else:
+            parts.append("sideways / consolidating structure")
+        if "Golden Cross" in ma_c:
+            parts[-1] += " with a fresh Golden Cross"
+        elif "Death Cross" in ma_c:
+            parts[-1] += " but a recent Death Cross"
+
+        if atr_pct is not None:
+            if atr_pct < 3:
+                parts.append(f"low volatility ({atr_pct:.1f}% ATR)")
+            elif atr_pct <= 5:
+                parts.append(f"moderate {atr_pct:.1f}% ATR")
+            else:
+                parts.append(f"{atr_pct:.1f}% ATR swings")
+
+        if buy is not None:
+            if in_zone or (gap_pct is not None and gap_pct <= 0):
+                parts.append(f"already inside its ${buy:,.2f} buy zone")
+            elif gap_pct is not None and gap_pct <= 8:
+                parts.append(f"close to its ${buy:,.2f} buy zone ({gap_pct:.1f}% away)")
+            else:
+                parts.append(f"{gap_pct:.1f}% above its ${buy:,.2f} buy zone, so waiting is safer")
+
+        val_bits = []
+        if pe_v is not None:
+            val_bits.append(f"P/E {pe_v:.2f}")
+        if roe_v is not None:
+            val_bits.append(f"ROE {roe_v:.2f}%")
+        if val_bits:
+            tag = "solid" if fund_pts >= 3 else ("mixed" if fund_pts == 2 else "weak")
+            parts.append(f"{tag} fundamentals ({', '.join(val_bits)})")
+        if roe_v is not None and roe_v < 0:
+            parts.append("negative ROE")
+        if rvol is not None and rvol >= 1.0:
+            parts.append(f"active volume ({rvol:.2f}x RVOL)")
+        if rsi_v is not None and rsi_v > 70:
+            parts.append(f"overbought RSI {rsi_v:.0f}")
+        if hist_v is not None and hist_v <= 0 and trend in ("downtrend", "sideways"):
+            parts.append("MACD still bearish")
+
+        reason = ", ".join(parts[:6])
+        reason = reason[0].upper() + reason[1:] + "."
+
+        rows.append(
+            {
+                "Ticker": tk,
+                "Company": name,
+                "Score": round(score, 1),
+                "Preferred": style,
+                "Price": f"${price:,.2f}" if price > 0 else "N/A",
+                "Buy Zone": f"${zlo:,.2f}–${zhi:,.2f} (SL ${sl:,.2f})" if buy is not None else "N/A",
+                "Reason": reason,
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame()
+    out = pd.DataFrame(rows).sort_values("Score", ascending=False).reset_index(drop=True)
+    out.insert(0, "Rank", range(1, len(out) + 1))
+    return out
+
+
+
 def _load_holdings() -> list[dict]:
     """[{date, symbol, side BUY/SELL, shares, price, name}, ...] (one row per transaction)."""
     out: list[dict] = []
@@ -6340,6 +6555,31 @@ with tab_watchlist:
             )
         except Exception:
             st.markdown(f"[🖥️ Open Investing.com Chart]({INVESTING_CHART_URL})")
+
+        # ---- Quick Ranking Across All ⭐ Charts You Checked
+        st.markdown("**🏆 Quick Ranking Across All ⭐ Charts You Checked**")
+        try:
+            _qr_df = _build_watch_ranking(wl_df, set(watched_set))
+            if _qr_df.empty:
+                st.info("Tick ⭐ Watch on one or more stocks in the table above to see the Quick Ranking.")
+            else:
+                _qr_cfg = {
+                    "Rank": st.column_config.NumberColumn("Rank", format="%d", width="small"),
+                    "Score": st.column_config.NumberColumn("Score", format="%.1f", width="small"),
+                    "Preferred": st.column_config.TextColumn("Preferred (Short Swing | Long Trade | Short & Long)", width="medium"),
+                    "Reason": st.column_config.TextColumn("Reason", width="large"),
+                }
+                try:
+                    st.dataframe(_qr_df, use_container_width=True, hide_index=True, column_config=_qr_cfg)
+                except Exception:
+                    st.dataframe(_qr_df, use_container_width=True, hide_index=True)
+                st.caption(
+                    "Ranking uses each ticked stock's own table/chart data: trend (MA50/MA200 + crossover), distance to the "
+                    "suggested buy zone, ATR %, RSI, MACD, RVOL, VWAP, tier, and D/E, ROE, P/E and liquidity. "
+                    "Higher score = cleaner setup right now. It is a screening aid, not financial advice."
+                )
+        except Exception as _e_qr:
+            st.warning(f"Quick Ranking could not be built: {_e_qr}")
 
         # ---- My Holdings dashboard (sits above "Suggest Price to Enter Level")
         try:
