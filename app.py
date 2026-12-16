@@ -3269,6 +3269,49 @@ def _save_holdings(txs: list[dict]) -> bool:
         return False
 
 
+def _hold_capital_file() -> str:
+    return os.path.join(os.path.dirname(HOLDINGS_FILE) or ".", "holdings_capital.json")
+
+
+def _load_hold_capital() -> float:
+    try:
+        fp_c = _hold_capital_file()
+        if os.path.exists(fp_c):
+            with open(fp_c, "r", encoding="utf-8") as f_c:
+                return max(0.0, float((json.load(f_c) or {}).get("capital") or 0.0))
+    except Exception:
+        pass
+    return 0.0
+
+
+def _save_hold_capital(val: float) -> bool:
+    try:
+        fp_c = _hold_capital_file()
+        os.makedirs(os.path.dirname(fp_c) or ".", exist_ok=True)
+        with open(fp_c, "w", encoding="utf-8") as f_c:
+            json.dump({"capital": float(val)}, f_c)
+        return True
+    except Exception:
+        return False
+
+
+def _hold_metric_html(label: str, value: str, color: str, delta: str = "", delta_up: bool = True) -> str:
+    """Looks like st.metric, but the big number can have its own colour."""
+    d_html = ""
+    if delta:
+        d_col, d_bg, d_ar = ("#3dd56d", "rgba(61,213,109,0.16)", "↑") if delta_up else ("#ff6c6c", "rgba(255,108,108,0.16)", "↓")
+        d_html = (
+            f'<div style="display:inline-block;margin-top:2px;padding:0 8px;border-radius:16px;background:{d_bg};'
+            f'color:{d_col};font-size:14px;line-height:1.6;">{d_ar} {delta}</div>'
+        )
+    return (
+        '<div style="padding:0 0 4px 0;">'
+        f'<div style="font-size:14px;opacity:0.6;line-height:1.5;">{label}</div>'
+        f'<div style="font-size:2.25rem;line-height:1.25;font-weight:400;color:{color};">{value}</div>'
+        f'{d_html}</div>'
+    )
+
+
 def _hold_replay(txs: list[dict]) -> tuple[dict, list[dict]]:
     """Average-cost method. Returns ({symbol: {shares, avg, cost, realized, name}}, transactions + running total)."""
     pos: dict = {}
@@ -3459,10 +3502,40 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
     with st.expander("💼 My Holdings Dashboard", expanded=True):
         if msg_h:
             st.success(msg_h)
+        if "hold_capital" not in st.session_state:
+            st.session_state["hold_capital"] = _load_hold_capital()
+        try:
+            _cap_val = float(st.session_state.get("hold_capital") or 0.0)
+        except Exception:
+            _cap_val = 0.0
+        _C_GREEN, _C_RED, _C_BLUE, _C_GREY = "#16a34a", "#dc2626", "#60a5fa", "#cbd5e1"
+        _pl_col = lambda v_c: _C_GREEN if v_c > 0 else (_C_RED if v_c < 0 else _C_GREY)
+        # Market value: green when it is above the capital invested at the beginning, otherwise light blue
+        _mv_col = _C_GREEN if (_cap_val > 0 and mv_tot > _cap_val) else _C_BLUE
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Market Value", f"${mv_tot:,.0f}")
-        m2.metric("Open P/L", f"{'-' if open_pl < 0 else ''}${abs(open_pl):,.0f}", f"{open_pct:+.2f}%")
-        m3.metric("Daily P/L", f"{'-' if day_tot < 0 else ''}${abs(day_tot):,.0f}", f"{day_pct:+.2f}%")
+        with m1:
+            st.markdown(_hold_metric_html("Market Value", f"${mv_tot:,.0f}", _mv_col), unsafe_allow_html=True)
+            st.number_input(
+                "Capital (USD) — money invested at the beginning", min_value=0.0, step=100.0, format="%.2f",
+                key="hold_capital",
+            )
+            if abs(float(st.session_state.get("hold_capital") or 0.0) - _load_hold_capital()) > 1e-9:
+                _save_hold_capital(float(st.session_state.get("hold_capital") or 0.0))
+            if _cap_val > 0:
+                _diff_cap = mv_tot - _cap_val
+                st.caption(f"Market Value − Capital = {'-' if _diff_cap < 0 else '+'}${abs(_diff_cap):,.0f}")
+        with m2:
+            st.markdown(
+                _hold_metric_html("Open P/L", f"{'-' if open_pl < 0 else ''}${abs(open_pl):,.0f}", _pl_col(open_pl),
+                                  f"{open_pct:+.2f}%", open_pct >= 0),
+                unsafe_allow_html=True,
+            )
+        with m3:
+            st.markdown(
+                _hold_metric_html("Daily P/L", f"{'-' if day_tot < 0 else ''}${abs(day_tot):,.0f}", _pl_col(day_tot),
+                                  f"{day_pct:+.2f}%", day_pct >= 0),
+                unsafe_allow_html=True,
+            )
         m4.metric("Realized P/L (sold)", f"{'-' if real_tot < 0 else ''}${abs(real_tot):,.0f}")
 
         st.markdown("**➕ Add Position**")
