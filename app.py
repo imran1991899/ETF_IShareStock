@@ -3515,12 +3515,24 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
         m1, m2, m3, m4 = st.columns(4)
         with m1:
             st.markdown(_hold_metric_html("Market Value", f"${mv_tot:,.0f}", _mv_col), unsafe_allow_html=True)
-            st.number_input(
-                "Capital (USD) — money invested at the beginning", min_value=0.0, step=100.0, format="%.2f",
-                key="hold_capital",
+            def _cap_on_change() -> None:
+                raw_c = str(st.session_state.get("hold_capital_txt") or "").replace("$", "").replace(",", "").strip()
+                try:
+                    v_c = max(0.0, float(raw_c)) if raw_c else 0.0
+                except Exception:
+                    v_c = float(st.session_state.get("hold_capital") or 0.0)   # not a number -> keep the old value
+                st.session_state["hold_capital"] = v_c
+                st.session_state["hold_capital_txt"] = f"${v_c:,.2f}"
+                _save_hold_capital(v_c)
+
+            if "hold_capital_txt" not in st.session_state:
+                st.session_state["hold_capital_txt"] = f"${_cap_val:,.2f}"
+            st.text_input(
+                "Capital (USD) — money invested at the beginning",
+                key="hold_capital_txt",
+                on_change=_cap_on_change,
+                help="Type the amount (e.g. 19000) and press Enter. It is shown as $19,000.00.",
             )
-            if abs(float(st.session_state.get("hold_capital") or 0.0) - _load_hold_capital()) > 1e-9:
-                _save_hold_capital(float(st.session_state.get("hold_capital") or 0.0))
             if _cap_val > 0:
                 _diff_cap = mv_tot - _cap_val
                 st.caption(f"Market Value − Capital = {'-' if _diff_cap < 0 else '+'}${abs(_diff_cap):,.0f}")
