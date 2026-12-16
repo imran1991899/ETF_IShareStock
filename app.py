@@ -2878,6 +2878,89 @@ def _qr_ok(cell) -> bool:
     return str(cell or "").strip().startswith("✅")
 
 
+_QR_NEWS_RULES = [
+    (("earnings", "eps", "revenue", "guidance", "outlook", "forecast", "beat", "miss", "profit", "quarter", "results"), "Earnings / guidance", 3),
+    (("upgrade", "downgrade", "price target", "analyst", "rating", "initiate", "overweight", "underweight"), "Analyst rating", 3),
+    (("fda", "approval", "trial", "recall", "lawsuit", "sues", "probe", "investigation", "settlement", "antitrust", "sec "), "Regulatory / legal", 3),
+    (("acquire", "acquisition", "merger", "buyout", "takeover", "spin-off", "divest", "deal"), "M&A / deal", 3),
+    (("tariff", "sanction", "export", "trade war", "ban "), "Trade / geopolitics", 2),
+    (("layoff", "job cuts", "restructur", "ceo", "cfo", "resign", "steps down", "appoint"), "Management / restructuring", 2),
+    (("buyback", "repurchase", "dividend", "stock split"), "Capital return", 2),
+    (("contract", "partnership", "launch", "data center", "chip", "ai "), "Business / product", 1),
+    (("oil", "crude", "gold", "copper", "fed ", "rate cut", "inflation"), "Macro / commodity", 1),
+]
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _qr_news_driver(tk: str) -> dict:
+    """Latest price move (1D / 5D) + the most important recent Yahoo Finance headline for a ticker."""
+    out: dict = {"chg1d": None, "chg5d": None, "title": "", "tag": "", "pub": "", "date": ""}
+    t_obj = None
+    try:
+        t_obj = yf.Ticker(tk) if yf is not None else None
+    except Exception:
+        t_obj = None
+
+    try:
+        h = _fetch_ohlcv_history(tk, t_obj, "3mo")
+        if h is not None and not h.empty and "Close" in h.columns:
+            c = pd.to_numeric(h["Close"], errors="coerce").dropna()
+            if len(c) >= 2:
+                out["chg1d"] = float((c.iloc[-1] / c.iloc[-2] - 1.0) * 100.0)
+            if len(c) >= 6:
+                out["chg5d"] = float((c.iloc[-1] / c.iloc[-6] - 1.0) * 100.0)
+    except Exception:
+        pass
+
+    try:
+        items = (t_obj.news or []) if t_obj is not None else []
+    except Exception:
+        items = []
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    best = None
+    for idx, it in enumerate(items[:12]):
+        try:
+            ct = it.get("content") if isinstance(it.get("content"), dict) else {}
+            title = str(it.get("title") or ct.get("title") or "").strip()
+            if not title:
+                continue
+            pub = str(
+                it.get("publisher")
+                or (ct.get("provider") or {}).get("displayName")
+                or ""
+            ).strip()
+            dt = None
+            raw_dt = ct.get("pubDate") or ct.get("displayTime")
+            if raw_dt:
+                dt = pd.to_datetime(raw_dt, errors="coerce", utc=True)
+            elif it.get("providerPublishTime"):
+                dt = pd.to_datetime(int(it["providerPublishTime"]), unit="s", utc=True)
+            if dt is not None and pd.notna(dt):
+                dt = dt.tz_localize(None)
+                age_days = max((now - dt).total_seconds() / 86400.0, 0.0)
+            else:
+                age_days = 30.0
+            low = " " + title.lower() + " "
+            tag, pts = "General news", 0
+            for kws, lbl, w in _QR_NEWS_RULES:
+                if any(k in low for k in kws) and w > pts:
+                    tag, pts = lbl, w
+            fresh = 2 if age_days <= 2 else (1 if age_days <= 7 else 0)
+            rank_val = pts * 2 + fresh - idx * 0.05
+            if best is None or rank_val > best[0]:
+                best = (rank_val, title, tag, pub, dt)
+        except Exception:
+            continue
+    if best:
+        _, title, tag, pub, dt = best
+        out["title"] = title[:110] + ("..." if len(title) > 110 else "")
+        out["tag"] = tag
+        out["pub"] = pub
+        out["date"] = dt.strftime("%d %b") if (dt is not None and pd.notna(dt)) else ""
+    return out
+
+
+
 def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
     """Rank ticked stocks. Every score point / reason comes from that stock's own indicator cells."""
     from urllib.parse import unquote_plus as _unq_qr
@@ -3065,6 +3148,42 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
             )
         company_link = f"{INVESTING_CHART_URL}{_qs}#{quote_plus(name)}"
 
+        # ---- why the stock moved: price move + most important recent headline / catalyst
+        why_txt = ""
+        try:
+            nd = _qr_news_driver(tk)
+            mv = []
+            if nd.get("chg1d") is not None:
+                mv.append(f"{nd['chg1d']:+.1f}% 1D")
+            if nd.get("chg5d") is not None:
+                mv.append(f"{nd['chg5d']:+.1f}% 5D")
+            ref = nd.get("chg5d") if nd.get("chg5d") is not None else nd.get("chg1d")
+            arrow = "▲" if (ref is not None and ref > 0) else ("▼" if (ref is not None and ref < 0) else "•")
+            lead = f"{arrow} {' / '.join(mv)}" if mv else "Move N/A"
+            if nd.get("title"):
+                src_bits = ", ".join(x for x in (nd.get("pub"), nd.get("date")) if x)
+                why_txt = f"{lead} — [{nd['tag']}] {nd['title']}" + (f" ({src_bits})" if src_bits else "")
+            else:
+                tech_bits = []
+                if "Golden Cross" in ma_c:
+                    tech_bits.append("fresh Golden Cross")
+                if "Death Cross" in ma_c:
+                    tech_bits.append("recent Death Cross")
+                if rvol is not None:
+                    tech_bits.append(f"{rvol:.2f}x RVOL")
+                if hist_v is not None:
+                    tech_bits.append("MACD bullish" if hist_v > 0 else "MACD bearish")
+                why_txt = f"{lead} — no fresh headline found; move looks technical ({', '.join(tech_bits) or 'no clear catalyst'})"
+        except Exception:
+            why_txt = "News / catalyst data unavailable"
+        ins_c = str(r.get("Status Fail Form 4 SEC (Jualan Insider)", ""))
+        if "JUALAN UTAMA" in ins_c:
+            why_txt += " | Insider: heavy selling (Form 4)"
+        elif "Belian" in ins_c:
+            why_txt += " | Insider: buying (Form 4)"
+        if "SPLIT" in str(r.get("Status Split", "")):
+            why_txt += f" | {str(r.get('Status Split'))}"
+
         rows.append(
             {
                 "Ticker": tk,
@@ -3074,6 +3193,7 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
                 "Price": f"${price:,.2f}" if price > 0 else "N/A",
                 "Buy Zone": f"${zlo:,.2f}–${zhi:,.2f} (SL ${sl:,.2f})" if buy is not None else "N/A",
                 "Reason": reason,
+                "Why Up / Down (News & Catalysts)": why_txt,
             }
         )
 
@@ -6582,6 +6702,7 @@ with tab_watchlist:
                     "Score": st.column_config.NumberColumn("Score", format="%.1f", width="small"),
                     "Preferred": st.column_config.TextColumn("Preferred (Short Swing | Long Trade | Short & Long)", width="medium"),
                     "Reason": st.column_config.TextColumn("Reason", width="large"),
+                    "Why Up / Down (News & Catalysts)": st.column_config.TextColumn("Why Up / Down (News & Catalysts)", width="large"),
                 }
                 try:
                     st.dataframe(_qr_df, use_container_width=True, hide_index=True, column_config=_qr_cfg)
@@ -6590,7 +6711,9 @@ with tab_watchlist:
                 st.caption(
                     "Ranking uses each ticked stock's own table/chart data: trend (MA50/MA200 + crossover), distance to the "
                     "suggested buy zone, ATR %, RSI, MACD, RVOL, VWAP, tier, and D/E, ROE, P/E and liquidity. "
-                    "Higher score = cleaner setup right now. It is a screening aid, not financial advice."
+                    "Higher score = cleaner setup right now. The Why Up / Down column shows the 1D / 5D price move plus the most "
+                    "important recent Yahoo Finance headline (earnings, analyst, legal, M&A, etc.); a headline is the latest likely "
+                    "catalyst, not a proven cause. It is a screening aid, not financial advice."
                 )
         except Exception as _e_qr:
             st.warning(f"Quick Ranking could not be built: {_e_qr}")
