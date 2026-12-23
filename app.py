@@ -1,9 +1,11 @@
+import base64
 import glob
 import hashlib
 import io
 import json
 import os
 import re
+import threading
 import time
 from urllib.parse import quote, quote_plus
 import pandas as pd
@@ -2852,11 +2854,135 @@ def _apply_column_filters(df: pd.DataFrame, key_prefix: str, skip_cols=()) -> pd
     return out
 
 
+# ---------------------------------------------------------------------------------------------
+# GitHub auto-save: ticks / holdings / capital are copied to a separate branch of the repo, so they
+# survive an app reboot or redeploy (the app server's own disk is wiped at that time).
+# ---------------------------------------------------------------------------------------------
+def _gh_data_cfg() -> dict | None:
+    token = st.secrets.get("GITHUB_DATA_TOKEN", "") or st.secrets.get("GITHUB_TOKEN", "")
+    if not token:
+        return None
+    owner = st.secrets.get("GITHUB_DATA_OWNER", DEFAULT_OWNER)
+    repo = st.secrets.get("GITHUB_DATA_REPO", DEFAULT_REPO)
+    return {
+        "token": token,
+        "api": f"https://api.github.com/repos/{owner}/{repo}",
+        "branch": st.secrets.get("GITHUB_DATA_BRANCH", "user-data"),
+    }
+
+
+@st.cache_resource
+def _gh_sync_state() -> dict:
+    # shared by all sessions of this running app
+    return {"lock": threading.RLock(), "synced": set(), "errors": {}, "retry_at": {}}
+
+
+def _gh_get_file(cfg: dict, path: str):
+    return requests.get(
+        f"{cfg['api']}/contents/{path}", headers=_gh_headers(cfg["token"]),
+        params={"ref": cfg["branch"]}, timeout=20,
+    )
+
+
+def _gh_ensure_branch(cfg: dict) -> None:
+    hdr = _gh_headers(cfg["token"])
+    if requests.get(f"{cfg['api']}/git/ref/heads/{cfg['branch']}", headers=hdr, timeout=20).status_code == 200:
+        return
+    info = requests.get(cfg["api"], headers=hdr, timeout=20)
+    info.raise_for_status()
+    base = requests.get(f"{cfg['api']}/git/ref/heads/{info.json()['default_branch']}", headers=hdr, timeout=20)
+    base.raise_for_status()
+    made = requests.post(
+        f"{cfg['api']}/git/refs", headers=hdr, timeout=20,
+        json={"ref": f"refs/heads/{cfg['branch']}", "sha": base.json()["object"]["sha"]},
+    )
+    if made.status_code not in (201, 422):   # 422 = branch already exists
+        made.raise_for_status()
+
+
+def _gh_upload(cfg: dict, local_path: str) -> None:
+    path = local_path.replace(os.sep, "/")
+    with open(local_path, "rb") as f_up:
+        content = base64.b64encode(f_up.read()).decode("ascii")
+    _gh_ensure_branch(cfg)
+    body = {"message": f"Auto-save {path} [skip ci]", "content": content, "branch": cfg["branch"]}
+    old = _gh_get_file(cfg, path)
+    if old.status_code == 200:
+        body["sha"] = old.json()["sha"]
+    elif old.status_code != 404:
+        old.raise_for_status()
+    put = requests.put(f"{cfg['api']}/contents/{path}", headers=_gh_headers(cfg["token"]), json=body, timeout=20)
+    put.raise_for_status()
+
+
+def _gh_pull(local_path: str) -> bool:
+    """Once per app start: bring the saved copy from GitHub. True = safe to use and overwrite."""
+    cfg = _gh_data_cfg()
+    if cfg is None:
+        return True
+    state = _gh_sync_state()
+    with state["lock"]:
+        if local_path in state["synced"]:
+            return True
+        if time.time() < state["retry_at"].get(local_path, 0.0):
+            return False
+        try:
+            resp = _gh_get_file(cfg, local_path.replace(os.sep, "/"))
+            if resp.status_code == 200:
+                raw = base64.b64decode(resp.json()["content"])
+                os.makedirs(os.path.dirname(local_path) or ".", exist_ok=True)
+                with open(local_path, "wb") as f_dl:
+                    f_dl.write(raw)
+            elif resp.status_code != 404:
+                resp.raise_for_status()
+        except Exception as exc:
+            state["errors"][local_path] = f"Cannot read from GitHub: {exc}"
+            state["retry_at"][local_path] = time.time() + 30
+            return False
+        state["synced"].add(local_path)
+        state["errors"].pop(local_path, None)
+        # nothing on GitHub yet but this server still has a file: upload it now
+        if resp.status_code == 404 and os.path.exists(local_path):
+            _gh_push(local_path)
+        return True
+
+
+def _gh_push(local_path: str) -> bool:
+    cfg = _gh_data_cfg()
+    if cfg is None:
+        return False
+    state = _gh_sync_state()
+    with state["lock"]:
+        # never overwrite the GitHub copy if it was not read first
+        if local_path not in state["synced"]:
+            _gh_pull(local_path)
+            return False
+        try:
+            _gh_upload(cfg, local_path)
+        except Exception as exc:
+            state["errors"][local_path] = f"Cannot save to GitHub: {exc}"
+            return False
+        state["errors"].pop(local_path, None)
+        return True
+
+
+def _gh_show_status() -> None:
+    if _gh_data_cfg() is None:
+        st.warning("GitHub auto-save is OFF: add GITHUB_TOKEN to Streamlit Secrets.")
+        return
+    errors = _gh_sync_state()["errors"]
+    if errors:
+        st.error("GitHub auto-save problem. Download a backup now.\n\n" + "\n\n".join(errors.values()))
+    else:
+        st.caption(f"☁️ GitHub auto-save ON (branch `{_gh_data_cfg()['branch']}`)")
+
+
 WATCHLIST_FILE = os.path.join("data", "watchlist_checked.json")
 WATCH_COL = "⭐ Watch"
 
 
 def _load_watchlist_checked() -> set[str]:
+    _gh_pull(WATCHLIST_FILE)
     try:
         if os.path.exists(WATCHLIST_FILE):
             with open(WATCHLIST_FILE, "r", encoding="utf-8") as f_w:
@@ -2872,6 +2998,7 @@ def _save_watchlist_checked(tickers: set[str]) -> None:
         os.makedirs(os.path.dirname(WATCHLIST_FILE), exist_ok=True)
         with open(WATCHLIST_FILE, "w", encoding="utf-8") as f_w:
             json.dump(sorted(tickers), f_w)
+        _gh_push(WATCHLIST_FILE)
     except Exception:
         pass
 
@@ -3236,6 +3363,7 @@ def _build_watch_ranking(src: pd.DataFrame, tickers: set[str]) -> pd.DataFrame:
 def _load_holdings() -> list[dict]:
     """[{date, symbol, side BUY/SELL, shares, price, name}, ...] (one row per transaction)."""
     out: list[dict] = []
+    _gh_pull(HOLDINGS_FILE)
     try:
         if os.path.exists(HOLDINGS_FILE):
             with open(HOLDINGS_FILE, "r", encoding="utf-8") as f_h:
@@ -3264,6 +3392,7 @@ def _save_holdings(txs: list[dict]) -> bool:
         os.makedirs(os.path.dirname(HOLDINGS_FILE), exist_ok=True)
         with open(HOLDINGS_FILE, "w", encoding="utf-8") as f_h:
             json.dump(txs, f_h, ensure_ascii=False, indent=1)
+        _gh_push(HOLDINGS_FILE)
         return True
     except Exception:
         return False
@@ -3274,6 +3403,7 @@ def _hold_capital_file() -> str:
 
 
 def _load_hold_capital() -> float:
+    _gh_pull(_hold_capital_file())
     try:
         fp_c = _hold_capital_file()
         if os.path.exists(fp_c):
@@ -3290,6 +3420,7 @@ def _save_hold_capital(val: float) -> bool:
         os.makedirs(os.path.dirname(fp_c) or ".", exist_ok=True)
         with open(fp_c, "w", encoding="utf-8") as f_c:
             json.dump({"capital": float(val)}, f_c)
+        _gh_push(fp_c)
         return True
     except Exception:
         return False
@@ -3502,8 +3633,10 @@ def _render_holdings_dashboard(name_map: dict, watch_syms: list, sb_map: dict | 
     with st.expander("💼 My Holdings Dashboard", expanded=True):
         if msg_h:
             st.success(msg_h)
-        if "hold_capital" not in st.session_state:
+        if "hold_capital" not in st.session_state or not st.session_state.get("_cap_synced"):
             st.session_state["hold_capital"] = _load_hold_capital()
+            st.session_state["_cap_synced"] = _gh_pull(_hold_capital_file())
+            st.session_state.pop("hold_capital_txt", None)
         try:
             _cap_val = float(st.session_state.get("hold_capital") or 0.0)
         except Exception:
@@ -6218,8 +6351,9 @@ document.getElementById("fs").onclick = function () {
 
 # The checked (liked) watchlist tickers live in session state AND in a small file, so they stay when the
 # data is refreshed / the watchlist is regenerated, until the user un-checks them.
-if "watchlist_checked" not in st.session_state:
+if "watchlist_checked" not in st.session_state or not st.session_state.get("_wl_synced"):
     st.session_state["watchlist_checked"] = _load_watchlist_checked()
+    st.session_state["_wl_synced"] = _gh_pull(WATCHLIST_FILE)
 
 
 if "action_status" not in st.session_state:
@@ -6237,6 +6371,8 @@ with st.sidebar:
         value="",
         type="password",
     )
+
+    _gh_show_status()
 
     action_feedback = st.empty()
     if st.session_state["action_status"]:
@@ -7024,6 +7160,47 @@ with tab_watchlist:
                         st.rerun()
                     except Exception as exc_w:
                         st.error(f"Could not read watchlist file: {exc_w}")
+
+            st.divider()
+            st.markdown("**Full backup: ticks + holdings + capital**")
+            _gh_show_status()
+            st.download_button(
+                "⬇️ Muat Turun Semua (.json)",
+                data=json.dumps(
+                    {"watchlist": sorted(watched_set), "holdings": _load_holdings(), "capital": _load_hold_capital()},
+                    ensure_ascii=False, indent=1,
+                ),
+                file_name=f"iswd_backup_{time.strftime('%Y%m%d')}.json",
+                mime="application/json",
+                key="full_download_btn",
+            )
+            if st.button("☁️ Save to GitHub now", key="gh_save_now"):
+                _save_watchlist_checked(watched_set)
+                _save_holdings(_load_holdings())
+                _save_hold_capital(_load_hold_capital())
+                st.rerun()
+            full_upload = st.file_uploader(
+                "Restore full backup (.json) — replaces holdings and capital, adds ticks",
+                type=["json"], key="full_upload_file",
+            )
+            if full_upload is not None:
+                full_id = str(getattr(full_upload, "file_id", full_upload.name))
+                if st.session_state.get("full_upload_done") != full_id:
+                    try:
+                        data_f = json.loads(full_upload.getvalue().decode("utf-8"))
+                        ticks_f = {str(x).strip().upper() for x in data_f["watchlist"] if str(x).strip()}
+                        txs_f, cap_f = list(data_f["holdings"]), float(data_f["capital"])
+                        watched_set |= ticks_f
+                        st.session_state["watchlist_checked"] = watched_set
+                        _save_watchlist_checked(watched_set)
+                        _save_holdings(txs_f)
+                        _save_hold_capital(cap_f)
+                        st.session_state.pop("hold_capital", None)
+                        st.session_state.pop("hold_capital_txt", None)
+                        st.session_state["full_upload_done"] = full_id
+                        st.rerun()
+                    except Exception as exc_f:
+                        st.error(f"Could not read backup file: {exc_f}")
 
 with tab2:
     st.subheader(f"Each Stock Increase / Decrease (Buy / Sell): {selected_date}" + (f" vs {compare_date}" if compare_date else ""))
