@@ -22,5 +22,13 @@
   "shares": 40.0,
   "price": 129.0,
   "name": "ORACLE CORP"
+ },
+ {
+  "date": "2026-07-02",
+  "symbol": "ADBE",
+  "side": "BUY",
+  "shares": 30.0,
+  "price": 211.5,
+  "name": "ADOBE INC"
  }
 ]
