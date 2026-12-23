@@ -14,5 +14,13 @@
   "shares": 50.0,
   "price": 66.9,
   "name": "NETFLIX INC"
+ },
+ {
+  "date": "2026-07-15",
+  "symbol": "ORCL",
+  "side": "BUY",
+  "shares": 40.0,
+  "price": 129.0,
+  "name": "ORACLE CORP"
  }
 ]
